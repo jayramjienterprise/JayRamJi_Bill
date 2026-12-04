@@ -825,7 +825,7 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
 
               {/* View Image */}
               <a
-                href={`${apiClient.getBaseUrl()}/invoices/${invoice.id || (invoice as any)._id}/download?format=png`}
+                href={`${apiClient.getBaseUrl()}/invoices/${invoice.id || (invoice as any)._id}/download?format=png&v=${invoice.revisionNumber || 1}`}
                 target="_blank"
                 rel="noreferrer"
                 className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-sm cursor-pointer inline-flex items-center space-x-1.5 transition"
@@ -837,7 +837,7 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
 
               {/* Download PDF */}
               <a
-                href={`${apiClient.getBaseUrl()}/invoices/${invoice.id || (invoice as any)._id}/download?format=pdf`}
+                href={`${apiClient.getBaseUrl()}/invoices/${invoice.id || (invoice as any)._id}/download?format=pdf&v=${invoice.revisionNumber || 1}`}
                 download={`${invoice.invoiceNumber || 'bill'}.pdf`}
                 target="_blank"
                 rel="noreferrer"

@@ -47,6 +47,7 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [invoiceDate, setInvoiceDate] = useState('');
+  const [invoicePaymentTerms, setInvoicePaymentTerms] = useState<string | null>(null);
   const [items, setItems] = useState<ItemInput[]>([]);
   const [taxOption, setTaxOption] = useState<'NONE' | 'EXCLUSIVE_18' | 'INCLUSIVE_18'>('NONE');
   const [termsAndConditions, setTermsAndConditions] = useState<string[]>([]);
@@ -93,6 +94,7 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
 
   // Inline Customer Modal state
   const [addCustomerOpen, setAddCustomerOpen] = useState(false);
+  const [editingCustomerId, setEditingCustomerId] = useState<string | null>(null);
   const [customerSubmitLoading, setCustomerSubmitLoading] = useState(false);
   const [customerErrorMsg, setCustomerErrorMsg] = useState<string | null>(null);
   const [customerForm, setCustomerForm] = useState({
@@ -135,6 +137,7 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
         setSelectedCustomer(inv.customerSnapshot as any);
       }
       setInvoiceDate(new Date(inv.invoiceDate).toISOString().split('T')[0]);
+      setInvoicePaymentTerms(inv.paymentTerms || null);
 
       let initialTaxOption: 'NONE' | 'EXCLUSIVE_18' | 'INCLUSIVE_18' = 'NONE';
       if (inv.taxMode === 'EXCLUSIVE' && inv.defaultTaxRateBps === 1800) {
@@ -232,7 +235,7 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
   async function loadCustomers(search = '') {
     if (!activeBusinessId) return;
     try {
-      const data = await apiClient.listCustomers({ active: true, search });
+      const data = await apiClient.listCustomers({ active: true, search, limit: 100 });
       setCustomers(data.customers);
     } catch (err) {
       console.error(err);
@@ -458,6 +461,7 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
   }
 
   function openAddCustomerModal() {
+    setEditingCustomerId(null);
     setCustomerForm({
       name: '',
       phone: '',
@@ -475,7 +479,27 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
     setAddCustomerOpen(true);
   }
 
-  async function handleCreateCustomer(e: React.FormEvent) {
+  function openEditCustomerModal() {
+    if (!selectedCustomer || !selectedCustomerId) return;
+    setEditingCustomerId(selectedCustomerId);
+    setCustomerForm({
+      name: selectedCustomer.name || '',
+      phone: selectedCustomer.contact?.phone || '',
+      email: selectedCustomer.contact?.email || '',
+      line1: selectedCustomer.address?.line1 || '',
+      line2: selectedCustomer.address?.line2 || '',
+      city: selectedCustomer.address?.city || '',
+      state: selectedCustomer.address?.state || '',
+      postalCode: selectedCustomer.address?.postalCode || '',
+      country: selectedCustomer.address?.country || 'India',
+      gstin: selectedCustomer.taxProfile?.gstin || '',
+      pan: selectedCustomer.taxProfile?.pan || '',
+    });
+    setCustomerErrorMsg(null);
+    setAddCustomerOpen(true);
+  }
+
+  async function handleSaveCustomerModal(e: React.FormEvent) {
     e.preventDefault();
     if (!activeBusinessId) return;
     setCustomerSubmitLoading(true);
@@ -499,17 +523,23 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
         gstin: customerForm.gstin.trim() || null,
         pan: customerForm.pan.trim() || null,
       },
-      notes: null,
     };
 
     try {
-      const created = await apiClient.createCustomer(payload);
-      await loadCustomers();
-      setSelectedCustomerId(created.id || (created as any)._id);
-      setSelectedCustomer(created);
+      if (editingCustomerId) {
+        const updated = await apiClient.updateCustomer(editingCustomerId, payload);
+        await loadCustomers();
+        setSelectedCustomer(updated);
+      } else {
+        const created = await apiClient.createCustomer({ ...payload, notes: null });
+        await loadCustomers();
+        setSelectedCustomerId(created.id || (created as any)._id);
+        setSelectedCustomer(created);
+      }
       setAddCustomerOpen(false);
+      setEditingCustomerId(null);
     } catch (err: any) {
-      setCustomerErrorMsg(err.message || 'Failed creating customer');
+      setCustomerErrorMsg(err.message || (editingCustomerId ? 'Failed updating customer' : 'Failed creating customer'));
     } finally {
       setCustomerSubmitLoading(false);
     }
@@ -638,7 +668,7 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
       taxMode: mappedTaxMode,
       defaultTaxRateBps: mappedTaxRateBps,
       discount: { type: 'NONE', value: 0 },
-      paymentTerms: undefined,
+      paymentTerms: invoicePaymentTerms ?? undefined,
       notes: undefined,
       termsAndConditions: termsAndConditions.map((t) => (t || '').toUpperCase().trim()).filter(Boolean),
       paymentStatus,
@@ -683,7 +713,7 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
         invoice={{
           invoiceNumber: customInvoiceNumber.trim() || 'DRAFT',
           invoiceDate: invoiceDate || new Date(),
-          paymentTerms: ((business?.invoiceSettings?.defaultPaymentTerms || 'WITHIN 15 DAYS CLEAR PAYMENT') as string).toUpperCase(),
+          paymentTerms: ((invoicePaymentTerms || business?.invoiceSettings?.defaultPaymentTerms || 'WITHIN 15 DAYS CLEAR PAYMENT') as string).toUpperCase(),
           amountInWords: amountInWords || 'Zero Rupees Only',
           termsAndConditions: termsAndConditions.map((t) => (t || '').toUpperCase()),
         }}
@@ -754,14 +784,26 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
                     <label className="block text-xs font-semibold text-text-secondary uppercase">
                       Customer *
                     </label>
-                    <button
-                      type="button"
-                      disabled={!editable}
-                      onClick={openAddCustomerModal}
-                      className="text-primary-700 hover:text-primary-800 text-xs font-bold cursor-pointer disabled:opacity-50"
-                    >
-                      + Add Customer
-                    </button>
+                    <div className="flex items-center space-x-2">
+                      {selectedCustomerId && selectedCustomer && (
+                        <button
+                          type="button"
+                          disabled={!editable}
+                          onClick={openEditCustomerModal}
+                          className="text-indigo-600 hover:text-indigo-700 text-xs font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          Edit Customer
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={!editable}
+                        onClick={openAddCustomerModal}
+                        className="text-primary-700 hover:text-primary-800 text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        + Add Customer
+                      </button>
+                    </div>
                   </div>
                   <div className="relative">
                     <select
@@ -772,6 +814,11 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
                       className="w-full pl-3 pr-8 py-2 bg-surface-app border border-border-app rounded-lg text-sm text-text-primary focus:outline-none appearance-none cursor-pointer font-semibold disabled:opacity-50"
                     >
                       <option value="">-- Choose Customer --</option>
+                      {selectedCustomerId && selectedCustomer && !customers.some((c) => (c.id || (c as any)._id) === selectedCustomerId) && (
+                        <option value={selectedCustomerId}>
+                          {selectedCustomer.name} {selectedCustomer.contact?.phone ? `(${selectedCustomer.contact.phone})` : ''}
+                        </option>
+                      )}
                       {customers.map((c) => (
                         <option key={c.id || (c as any)._id} value={c.id || (c as any)._id}>
                           {c.name} {c.contact?.phone ? `(${c.contact.phone})` : ''}
@@ -1815,15 +1862,20 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
         </div>
       )}
 
-      {/* Inline Add Customer Modal */}
+      {/* Inline Add / Edit Customer Modal */}
       {addCustomerOpen && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
           <div className="bg-surface-app border border-border-app p-6 rounded-2xl max-w-md w-full shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-border-light pb-2">
-              <h3 className="text-base font-bold text-text-primary">Add New Customer</h3>
+              <h3 className="text-base font-bold text-text-primary">
+                {editingCustomerId ? 'Edit Customer Details' : 'Add New Customer'}
+              </h3>
               <button
                 type="button"
-                onClick={() => setAddCustomerOpen(false)}
+                onClick={() => {
+                  setAddCustomerOpen(false);
+                  setEditingCustomerId(null);
+                }}
                 className="text-text-muted hover:text-text-primary font-bold text-xl cursor-pointer"
               >
                 &times;
@@ -1836,7 +1888,7 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
               </div>
             )}
 
-            <form onSubmit={handleCreateCustomer} className="space-y-3 text-xs">
+            <form onSubmit={handleSaveCustomerModal} className="space-y-3 text-xs">
               <div>
                 <label className="block text-text-secondary font-semibold mb-1">Customer Name *</label>
                 <input
@@ -1879,7 +1931,17 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-text-secondary font-semibold mb-1">Address Line 2</label>
+                <input
+                  type="text"
+                  value={customerForm.line2}
+                  onChange={(e) => setCustomerForm({ ...customerForm, line2: e.target.value })}
+                  className="w-full px-3 py-1.5 bg-surface-2-app border border-border-app rounded-lg text-text-primary focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
                 <div>
                   <label className="block text-text-secondary font-semibold mb-1">City</label>
                   <input
@@ -1895,6 +1957,15 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
                     type="text"
                     value={customerForm.state}
                     onChange={(e) => setCustomerForm({ ...customerForm, state: e.target.value })}
+                    className="w-full px-3 py-1.5 bg-surface-2-app border border-border-app rounded-lg text-text-primary focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-text-secondary font-semibold mb-1">Postal Code</label>
+                  <input
+                    type="text"
+                    value={customerForm.postalCode}
+                    onChange={(e) => setCustomerForm({ ...customerForm, postalCode: e.target.value })}
                     className="w-full px-3 py-1.5 bg-surface-2-app border border-border-app rounded-lg text-text-primary focus:outline-none"
                   />
                 </div>
@@ -1924,7 +1995,10 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
               <div className="flex space-x-3 pt-3 border-t border-border-app">
                 <button
                   type="button"
-                  onClick={() => setAddCustomerOpen(false)}
+                  onClick={() => {
+                    setAddCustomerOpen(false);
+                    setEditingCustomerId(null);
+                  }}
                   className="flex-1 py-2 bg-surface-2-app hover:bg-surface-app border border-border-app rounded-lg font-bold text-text-secondary cursor-pointer"
                 >
                   Cancel
@@ -1934,7 +2008,7 @@ export default function EditInvoicePage({ params }: { params: Promise<{ id: stri
                   disabled={customerSubmitLoading}
                   className="flex-1 py-2 bg-primary-700 hover:bg-primary-800 text-white rounded-lg font-bold shadow-sm transition disabled:opacity-50 cursor-pointer"
                 >
-                  {customerSubmitLoading ? 'Saving...' : 'Create Customer'}
+                  {customerSubmitLoading ? 'Saving...' : (editingCustomerId ? 'Update Customer' : 'Create Customer')}
                 </button>
               </div>
             </form>

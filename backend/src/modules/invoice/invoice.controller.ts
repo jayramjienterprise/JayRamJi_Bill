@@ -461,38 +461,91 @@ export async function updateInvoice(req: Request, res: Response, next: NextFunct
     const oldTotals = { ...invoice.totals };
     const oldRevisionNumber = invoice.revisionNumber || 1;
 
-    // 2. Validate Customer if changing
+    // 2. Validate Customer if provided & keep customerSnapshot synced
     let customerChanged = false;
     let customerDoc: any = null;
     if (updates.customerId) {
+      const isSameCustomer = invoice.customerId?.toString() === updates.customerId;
       customerDoc = await Customer.findOne({
         _id: updates.customerId,
         businessId: req.businessId,
-        active: true,
+        ...(isSameCustomer ? {} : { active: true }),
       });
       if (!customerDoc) {
         return next(new AppError('Active customer profile not found in this business scope', 404, 'INVALID_CUSTOMER'));
       }
-      if (invoice.customerId?.toString() !== customerDoc._id.toString()) {
+      if (!isSameCustomer) {
         customerChanged = true;
         invoice.customerId = customerDoc._id;
       }
     }
 
-    // Update customer snapshot if customer changed or direct customer info provided
-    if (customerChanged && customerDoc) {
-      invoice.customerSnapshot = {
+    // Update customer snapshot whenever customerId is supplied (including same customer
+    // whose profile details may have been updated) or direct customer info is provided
+    if (customerDoc) {
+      const rawContact =
+        customerDoc.contact && typeof (customerDoc.contact as any).toObject === 'function'
+          ? (customerDoc.contact as any).toObject()
+          : customerDoc.contact;
+      const rawAddress =
+        customerDoc.address && typeof (customerDoc.address as any).toObject === 'function'
+          ? (customerDoc.address as any).toObject()
+          : customerDoc.address;
+      const rawTaxProfile =
+        customerDoc.taxProfile && typeof (customerDoc.taxProfile as any).toObject === 'function'
+          ? (customerDoc.taxProfile as any).toObject()
+          : customerDoc.taxProfile;
+
+      const freshCustomerSnapshot = {
         name: customerDoc.name,
-        contact: customerDoc.contact,
-        address: customerDoc.address,
-        taxProfile: customerDoc.taxProfile,
+        contact: {
+          phone: rawContact?.phone ?? null,
+          email: rawContact?.email ?? null,
+        },
+        address: {
+          line1: rawAddress?.line1 ?? null,
+          line2: rawAddress?.line2 ?? null,
+          city: rawAddress?.city ?? null,
+          state: rawAddress?.state ?? null,
+          postalCode: rawAddress?.postalCode ?? null,
+          country: rawAddress?.country ?? 'India',
+        },
+        taxProfile: {
+          gstin: rawTaxProfile?.gstin ?? null,
+          pan: rawTaxProfile?.pan ?? null,
+        },
         ...(updates.customerSnapshot || updates.customer || {}),
       };
+
+      const normalizeForCompare = (snap: any) => ({
+        name: snap?.name ?? null,
+        phone: snap?.contact?.phone ?? null,
+        email: snap?.contact?.email ?? null,
+        line1: snap?.address?.line1 ?? null,
+        line2: snap?.address?.line2 ?? null,
+        city: snap?.address?.city ?? null,
+        state: snap?.address?.state ?? null,
+        postalCode: snap?.address?.postalCode ?? null,
+        country: snap?.address?.country ?? 'India',
+        gstin: snap?.taxProfile?.gstin ?? null,
+        pan: snap?.taxProfile?.pan ?? null,
+      });
+
+      if (
+        JSON.stringify(normalizeForCompare(oldSnapshot.customerSnapshot)) !==
+        JSON.stringify(normalizeForCompare(freshCustomerSnapshot))
+      ) {
+        customerChanged = true;
+      }
+
+      invoice.customerSnapshot = freshCustomerSnapshot;
+      invoice.markModified('customerSnapshot');
     } else if (updates.customerSnapshot || updates.customer) {
       invoice.customerSnapshot = {
         ...(invoice.customerSnapshot || {}),
         ...(updates.customerSnapshot || updates.customer),
       };
+      invoice.markModified('customerSnapshot');
       customerChanged = true;
     }
 
@@ -1926,6 +1979,10 @@ export async function downloadInvoiceFile(req: Request, res: Response, next: Nex
     };
 
     const { pngBuffer, pdfBuffer } = await DocumentGenerationService.generateBuffers(renderData as any);
+
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
 
     if (format === 'png') {
       res.setHeader('Content-Type', 'image/png');
