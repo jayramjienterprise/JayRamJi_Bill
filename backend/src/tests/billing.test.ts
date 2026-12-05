@@ -547,15 +547,17 @@ describe('Billing Engine Core Tests', () => {
       expect(dbInvoice!.customerSnapshot.name).toBe('AON CLIENT');
       expect(dbInvoice!.businessSnapshot.name).toBe('Test Business');
 
-      // 4. Try modifying finalized invoice (should fail)
+      // 4. Editing finalized invoice preserves invoiceNumber and increments revisionNumber
       const modifyRes = await request(app)
         .patch(`/api/invoices/${draftInvoice._id}`)
         .set('Authorization', `Bearer ${token}`)
         .set('x-business-id', business._id.toString())
         .send({
-          notes: 'Try editing details',
+          notes: 'Updated notes after finalization',
         });
-      expect(modifyRes.status).toBe(400); // Blocked
+      expect(modifyRes.status).toBe(200);
+      expect(modifyRes.body.data.invoice.invoiceNumber).toBe('TBI-000001');
+      expect(modifyRes.body.data.revisionNumber).toBe(2);
     });
 
     it('should block double-finalizing an invoice', async () => {
@@ -1035,23 +1037,37 @@ describe('Billing Engine Core Tests', () => {
         .set('x-business-id', business._id.toString())
         .send({ amountMinor: 100000, method: 'CASH' });
 
-      // Attempt to modify invoice content via patch (must fail)
+      // Modify finalized invoice items and verify confirmed payment is preserved and summary recalculated
       const patchRes = await request(app)
         .patch(`/api/invoices/${draftId}`)
         .set('Authorization', `Bearer ${token}`)
         .set('x-business-id', business._id.toString())
-        .send({ items: [{ productId: product._id.toString(), type: 'SERVICE', description: 'HACKED DESCRIPTION', uom: 'JOB', quantity: 5, unitPriceMinor: 500000 }] });
-      expect(patchRes.status).toBe(400);
+        .send({
+          items: [
+            {
+              productId: product._id.toString(),
+              type: 'SERVICE',
+              description: 'UPDATED DESCRIPTION',
+              uom: 'JOB',
+              quantity: 5,
+              unitPriceMinor: 500000,
+            },
+          ],
+        });
+      expect(patchRes.status).toBe(200);
+      expect(patchRes.body.data.revisionNumber).toBe(2);
 
-      // Verify invoice content is intact
+      // Verify updated totals preserve existing confirmed payment and recompute due balance
       const invCheck = await request(app)
         .get(`/api/invoices/${draftId}`)
         .set('Authorization', `Bearer ${token}`)
         .set('x-business-id', business._id.toString());
       expect(invCheck.body.data.invoice.status).toBe('FINALIZED');
-      expect(invCheck.body.data.invoice.items[0].description).toBe('ORIGINAL DESCRIPTION');
-      expect(invCheck.body.data.invoice.totals.grandTotalMinor).toBe(100000);
-      expect(invCheck.body.data.invoice.paymentSummary.status).toBe('PAID');
+      expect(invCheck.body.data.invoice.items[0].description).toBe('UPDATED DESCRIPTION');
+      expect(invCheck.body.data.invoice.totals.grandTotalMinor).toBe(2500000);
+      expect(invCheck.body.data.invoice.paymentSummary.paidAmountMinor).toBe(100000);
+      expect(invCheck.body.data.invoice.paymentSummary.dueAmountMinor).toBe(2400000);
+      expect(invCheck.body.data.invoice.paymentSummary.status).toBe('PARTIALLY_PAID');
     });
   });
 
@@ -1203,14 +1219,16 @@ describe('Billing Engine Core Tests', () => {
       expect(fullFinalizedRes.body.data.invoice.customerSnapshot.name).toBe('Test Customer');
       expect(fullFinalizedRes.body.data.invoice.businessSnapshot.name).toBe('Test Business');
 
-      // Step 6: Immutability Protection
-      // Attempting to modify finalized invoice fields directly must fail
+      // Step 6: Controlled Finalized Invoice Revision Edit (preserves invoice number and snapshots)
+      const preEditNumber = fullFinalizedRes.body.data.invoice.invoiceNumber;
       const editAttempt = await request(app)
         .patch(`/api/invoices/${draft._id}`)
         .set('Authorization', `Bearer ${token}`)
         .set('x-business-id', business._id.toString())
         .send({ invoiceDate: '2026-09-01' });
-      expect(editAttempt.status).toBe(400);
+      expect(editAttempt.status).toBe(200);
+      expect(editAttempt.body.data.invoice.invoiceNumber).toBe(preEditNumber);
+      expect(editAttempt.body.data.revisionNumber).toBe(2);
 
       // Step 7: Master Data Changes Must Not Affect Historical Snapshots
       // Change customer master data

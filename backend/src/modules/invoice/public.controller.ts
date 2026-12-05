@@ -90,6 +90,16 @@ export async function getPublicInvoice(req: Request, res: Response, next: NextFu
       return next(new AppError('This bill link has expired', 400, 'PUBLIC_LINK_EXPIRED'));
     }
 
+    if (invoice.invoiceType === 'GST') {
+      return next(
+        new AppError(
+          'GST invoice public sharing is not enabled yet',
+          400,
+          'INVALID_INVOICE_TYPE'
+        )
+      );
+    }
+
     const assetData = await resolveInvoiceAssets(invoice);
 
     res.status(200).json({

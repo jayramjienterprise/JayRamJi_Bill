@@ -1,7 +1,9 @@
 import { Request, Response, NextFunction } from 'express';
+import { Types } from 'mongoose';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env';
 import { User, IUser } from '../database/models/User';
+import { Business } from '../database/models/Business';
 import { BusinessMember, IBusinessMember } from '../database/models/BusinessMember';
 import { AppError } from './errorHandler';
 
@@ -57,20 +59,47 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
     req.user = user;
 
     // Resolve current business tenant context
-    const requestedBusinessId = req.headers['x-business-id'] as string;
+    const rawHeader = req.headers['x-business-id'];
+    const requestedBusinessId = typeof rawHeader === 'string' ? rawHeader.trim() : '';
     let membership: IBusinessMember | null = null;
 
     if (requestedBusinessId) {
+      if (!Types.ObjectId.isValid(requestedBusinessId)) {
+        return next(new AppError('Invalid business workspace identifier', 400, 'BAD_REQUEST'));
+      }
+
       membership = await BusinessMember.findOne({
         businessId: requestedBusinessId,
         userId: user._id,
         status: 'ACTIVE',
       });
-    }
 
-    // If requested business is not specified or does not belong to this user,
-    // fallback gracefully to the user's first active business membership
-    if (!membership) {
+      if (!membership) {
+        return next(
+          new AppError(
+            'You do not have active access to the requested business workspace',
+            403,
+            'FORBIDDEN'
+          )
+        );
+      }
+
+      const requestedBusiness = await Business.findOne({
+        _id: membership.businessId,
+        status: 'ACTIVE',
+      }).select('_id status');
+
+      if (!requestedBusiness) {
+        return next(
+          new AppError(
+            'Requested business workspace does not exist or is inactive',
+            403,
+            'FORBIDDEN'
+          )
+        );
+      }
+    } else {
+      // Only fall back when the client did not specify an x-business-id header
       membership = await BusinessMember.findOne({
         userId: user._id,
         status: 'ACTIVE',

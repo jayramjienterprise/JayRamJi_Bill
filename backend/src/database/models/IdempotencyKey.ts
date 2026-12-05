@@ -3,6 +3,9 @@ import mongoose, { Schema, Document } from 'mongoose';
 export interface IIdempotencyKey extends Document {
   key: string;
   businessId: mongoose.Types.ObjectId;
+  method?: string;
+  path?: string;
+  requestHash?: string;
   responseStatus: number;
   responseBody: any;
   createdAt: Date;
@@ -11,6 +14,9 @@ export interface IIdempotencyKey extends Document {
 const IdempotencyKeySchema = new Schema<IIdempotencyKey>({
   key: { type: String, required: true },
   businessId: { type: Schema.Types.ObjectId, ref: 'Business', required: true },
+  method: { type: String, required: false },
+  path: { type: String, required: false },
+  requestHash: { type: String, required: false },
   responseStatus: { type: Number, required: true },
   responseBody: { type: Schema.Types.Mixed, required: true },
   createdAt: { type: Date, default: Date.now },

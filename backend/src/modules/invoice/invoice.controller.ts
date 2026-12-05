@@ -428,6 +428,8 @@ export async function getInvoice(req: Request, res: Response, next: NextFunction
       return next(new AppError('Invoice not found', 404, 'NOT_FOUND'));
     }
 
+    assertNormalInvoice(invoice);
+
     res.status(200).json({
       success: true,
       data: { invoice },
@@ -824,6 +826,8 @@ export async function getInvoiceRevisions(req: Request, res: Response, next: Nex
     if (!invoice) {
       return next(new AppError('Invoice not found', 404, 'NOT_FOUND'));
     }
+
+    assertNormalInvoice(invoice);
 
     const revisions = await InvoiceRevision.find({
       invoiceId: invoice._id,
@@ -1870,6 +1874,7 @@ export async function enableShareLink(req: Request, res: Response, next: NextFun
     if (!invoice) {
       return next(new AppError('Invoice not found', 404, 'INVOICE_NOT_FOUND'));
     }
+    assertNormalInvoice(invoice);
     if (invoice.status === 'DRAFT') {
       return next(new AppError('Draft invoices cannot be shared publicly', 400, 'INVOICE_NOT_EDITABLE'));
     }
@@ -1911,6 +1916,7 @@ export async function disableShareLink(req: Request, res: Response, next: NextFu
     if (!invoice) {
       return next(new AppError('Invoice not found', 404, 'INVOICE_NOT_FOUND'));
     }
+    assertNormalInvoice(invoice);
 
     invoice.publicAccess = {
       enabled: false,
@@ -2064,6 +2070,7 @@ export async function listPayments(req: Request, res: Response, next: NextFuncti
     if (!invoice) {
       return next(new AppError('Invoice not found', 404, 'NOT_FOUND'));
     }
+    assertNormalInvoice(invoice);
     const payments = await Payment.find({ invoiceId: invoice._id, businessId: req.businessId });
     res.status(200).json({
       success: true,
@@ -2084,6 +2091,7 @@ export async function uploadPaymentProof(req: Request, res: Response, next: Next
     if (!invoice) {
       return next(new AppError('Invoice not found', 404, 'NOT_FOUND'));
     }
+    assertNormalInvoice(invoice);
 
     const allowedMimeTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/pdf'];
     const allowedExtensions = ['png', 'jpg', 'jpeg', 'webp', 'pdf'];
@@ -2167,6 +2175,7 @@ export async function recordPayment(req: Request, res: Response, next: NextFunct
       if (!invoice) {
         throw new AppError('Invoice not found', 404, 'NOT_FOUND');
       }
+      assertNormalInvoice(invoice);
       if (invoice.status !== 'FINALIZED') {
         throw new AppError('Payments can only be recorded for finalized invoices', 400, 'BAD_REQUEST');
       }
@@ -2370,6 +2379,7 @@ export async function reversePayment(req: Request, res: Response, next: NextFunc
       if (!invoice) {
         throw new AppError('Invoice not found', 404, 'NOT_FOUND');
       }
+      assertNormalInvoice(invoice);
 
       const payment = await Payment.findOne({ _id: paymentId, invoiceId: invoice._id, businessId: req.businessId }).session(session);
       if (!payment) {

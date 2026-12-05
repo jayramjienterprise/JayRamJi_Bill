@@ -58,6 +58,7 @@ export interface IInvoice extends Document {
   invoiceType: InvoiceType;
   invoiceNumber: string | null;
   invoiceDate: Date;
+  dueDate?: Date | null;
   financialYear?: string | null;
   status: 'DRAFT' | 'FINALIZED' | 'CANCELLED';
   currency: 'INR';
@@ -81,6 +82,21 @@ export interface IInvoice extends Document {
   } | null;
   gstMetadata?: {
     totalTaxInWords?: string | null;
+  } | null;
+  issuance?: {
+    isIssued?: boolean;
+    issuedAt?: Date | null;
+    isReported?: boolean;
+    reportedAt?: Date | null;
+  } | null;
+  finalizationOperation?: {
+    operationId?: string | null;
+    state?: 'NONE' | 'IN_PROGRESS' | 'COMPLETED' | 'FAILED';
+    allocatedInvoiceNumber?: string | null;
+    startedAt?: Date | null;
+    lockExpiresAt?: Date | null;
+    completedAt?: Date | null;
+    errorMessage?: string | null;
   } | null;
   taxMode: 'NONE' | 'EXCLUSIVE' | 'INCLUSIVE';
   defaultTaxRateBps: number;
@@ -297,6 +313,7 @@ const InvoiceSchema = new Schema<IInvoice>(
     },
     invoiceNumber: { type: String, default: null, trim: true },
     invoiceDate: { type: Date, required: true },
+    dueDate: { type: Date, default: null },
     financialYear: { type: String, default: null, trim: true },
     status: { type: String, required: true, enum: ['DRAFT', 'FINALIZED', 'CANCELLED'], default: 'DRAFT' },
     currency: { type: String, required: true, enum: ['INR'], default: 'INR' },
@@ -338,6 +355,37 @@ const InvoiceSchema = new Schema<IInvoice>(
       type: new Schema(
         {
           totalTaxInWords: { type: String, default: null },
+        },
+        { _id: false }
+      ),
+      default: undefined,
+    },
+    issuance: {
+      type: new Schema(
+        {
+          isIssued: { type: Boolean, default: false },
+          issuedAt: { type: Date, default: null },
+          isReported: { type: Boolean, default: false },
+          reportedAt: { type: Date, default: null },
+        },
+        { _id: false }
+      ),
+      default: undefined,
+    },
+    finalizationOperation: {
+      type: new Schema(
+        {
+          operationId: { type: String, default: null },
+          state: {
+            type: String,
+            enum: ['NONE', 'IN_PROGRESS', 'COMPLETED', 'FAILED'],
+            default: 'NONE',
+          },
+          allocatedInvoiceNumber: { type: String, default: null },
+          startedAt: { type: Date, default: null },
+          lockExpiresAt: { type: Date, default: null },
+          completedAt: { type: Date, default: null },
+          errorMessage: { type: String, default: null },
         },
         { _id: false }
       ),

@@ -41,6 +41,7 @@ export interface IPayment extends Document {
   proof?: IPaymentProof | null;
   paidAt: Date;
   notes: string | null;
+  idempotencyKey?: string | null;
   recordedBy: mongoose.Types.ObjectId;
   status: 'CONFIRMED' | 'REVERSED';
   createdAt: Date;
@@ -89,6 +90,7 @@ const PaymentSchema = new Schema<IPayment>(
     },
     paidAt: { type: Date, required: true },
     notes: { type: String, default: null },
+    idempotencyKey: { type: String, default: null },
     recordedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     status: {
       type: String,
@@ -103,6 +105,13 @@ const PaymentSchema = new Schema<IPayment>(
 
 PaymentSchema.index({ businessId: 1, invoiceId: 1 });
 PaymentSchema.index({ businessId: 1, createdAt: -1 });
+PaymentSchema.index(
+  { businessId: 1, invoiceId: 1, idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $type: 'string' } },
+  }
+);
 
 export const Payment = mongoose.models.Payment || mongoose.model<IPayment>('Payment', PaymentSchema);
 export default Payment;

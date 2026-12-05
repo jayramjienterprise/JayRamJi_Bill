@@ -1,6 +1,9 @@
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { Business } from '../../database/models/Business';
+import { Invoice } from '../../database/models/Invoice';
+import { InvoiceSequence } from '../../database/models/InvoiceSequence';
+import { GstNumberingService, GST_SEQUENCE_KEY } from '../../services/GstNumberingService';
 import { AppError } from '../../middleware/errorHandler';
 
 function maskAccountNumber(accountNumber: string | null): string | null {
@@ -12,10 +15,21 @@ function maskAccountNumber(accountNumber: string | null): string | null {
 }
 
 // Zod validation schemas
+const nullableStateCodeSchema = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? null : val),
+  z
+    .string()
+    .trim()
+    .regex(/^\d{2}$/, 'State code must be a valid 2-digit Indian GST state code (e.g. "24")')
+    .nullable()
+    .optional()
+);
+
 const updateBusinessSchema = z.object({
   name: z.string().min(1, 'Business name cannot be empty').optional(),
   legalName: z.string().nullable().optional(),
   displayName: z.string().nullable().optional(),
+  tagline: z.string().max(160, 'Tagline cannot exceed 160 characters').nullable().optional(),
   address: z
     .object({
       line1: z.string().min(1, 'Address Line 1 is required'),
@@ -23,6 +37,7 @@ const updateBusinessSchema = z.object({
       displayAddress: z.string().nullable().optional(),
       city: z.string().nullable().optional(),
       state: z.string().nullable().optional(),
+      stateCode: nullableStateCodeSchema,
       postalCode: z.string().nullable().optional(),
       country: z.string().default('India'),
     })
@@ -56,6 +71,10 @@ const updateBusinessSchema = z.object({
 const updateInvoiceSettingsSchema = z.object({
   invoiceTitle: z.string().min(1, 'Invoice title is required'),
   prefix: z.string().min(1, 'Invoice prefix is required'),
+  gstPrefix: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? null : val),
+    z.string().trim().nullable().optional()
+  ),
   defaultCurrency: z.enum(['INR']),
   defaultPaymentTerms: z.string().nullable().optional(),
   defaultTaxMode: z.enum(['NONE', 'EXCLUSIVE', 'INCLUSIVE']),
@@ -105,6 +124,12 @@ export async function updateBusiness(req: Request, res: Response, next: NextFunc
     if (validated.name !== undefined) updateFields.name = validated.name;
     if (validated.legalName !== undefined) updateFields.legalName = validated.legalName;
     if (validated.displayName !== undefined) updateFields.displayName = validated.displayName;
+    if (validated.tagline !== undefined) {
+      updateFields.tagline =
+        typeof validated.tagline === 'string' && validated.tagline.trim() === ''
+          ? null
+          : validated.tagline?.trim() ?? null;
+    }
     if (validated.timezone !== undefined) updateFields.timezone = validated.timezone;
 
     if (validated.address) {
@@ -160,9 +185,44 @@ export async function updateInvoiceSettings(
   try {
     const validated = updateInvoiceSettingsSchema.parse(req.body);
 
+    const existingBusiness = await Business.findById(req.businessId);
+    if (!existingBusiness) {
+      return next(new AppError('Business settings not found', 404, 'NOT_FOUND'));
+    }
+
     const updateFields: Record<string, any> = {};
     for (const [key, value] of Object.entries(validated)) {
+      if (key === 'gstPrefix') continue;
       updateFields[`invoiceSettings.${key}`] = value;
+    }
+
+    if (validated.gstPrefix !== undefined) {
+      const normalizedGstPrefix =
+        validated.gstPrefix !== null ? GstNumberingService.validateGstPrefix(validated.gstPrefix) : null;
+      const currentConfiguredGstPrefix = existingBusiness.invoiceSettings?.gstPrefix ?? null;
+
+      if (normalizedGstPrefix !== currentConfiguredGstPrefix) {
+        const [existingGstSeq, existingGstInvoice] = await Promise.all([
+          InvoiceSequence.exists({ businessId: req.businessId, key: GST_SEQUENCE_KEY }),
+          Invoice.exists({
+            businessId: req.businessId,
+            invoiceType: 'GST',
+            invoiceNumber: { $ne: null },
+          }),
+        ]);
+
+        if (existingGstSeq || existingGstInvoice) {
+          return next(
+            new AppError(
+              'GST invoice prefix cannot be modified after GST numbering sequence or finalized GST invoices exist',
+              409,
+              'GST_PREFIX_LOCKED'
+            )
+          );
+        }
+      }
+
+      updateFields['invoiceSettings.gstPrefix'] = normalizedGstPrefix;
     }
 
     const business = await Business.findByIdAndUpdate(

@@ -53,6 +53,7 @@ const InvoiceRevisionSchema = new Schema<IInvoiceRevision>(
 );
 
 InvoiceRevisionSchema.index({ businessId: 1, invoiceId: 1, revisionNumber: -1 });
+InvoiceRevisionSchema.index({ businessId: 1, invoiceId: 1, revisionNumber: 1 }, { unique: true });
 
 export const InvoiceRevision =
   mongoose.models.InvoiceRevision || mongoose.model<IInvoiceRevision>('InvoiceRevision', InvoiceRevisionSchema);

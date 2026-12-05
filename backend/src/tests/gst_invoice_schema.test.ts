@@ -4,6 +4,7 @@ import { Customer } from '../database/models/Customer';
 import { Invoice } from '../database/models/Invoice';
 import { PaymentAccount } from '../database/models/PaymentAccount';
 import { deriveIndianFinancialYear } from '../utils/financialYear';
+import { GstInvoiceCalculationService } from '../services/GstInvoiceCalculationService';
 
 const TEST_MONGO_URI = 'mongodb://127.0.0.1:27017/jayramji_bill_gst_schema_test';
 
@@ -454,5 +455,86 @@ describe('Phase 1 — GST Invoice Schema & Backward Compatibility', () => {
         invoiceSettings: { gstPrefix: 'TOO-LONG-PREFIX' },
       })
     ).rejects.toThrow();
+  });
+
+  it('persists GstInvoiceCalculationService output (incl. negative roundingMinor and gstSummary) into Invoice schema and round-trips without drift', async () => {
+    const calc = GstInvoiceCalculationService.calculate({
+      supplyType: 'INTRA_STATE',
+      items: [
+        {
+          description: 'Copper Pipe',
+          hsnSac: '7411',
+          uom: 'MTR',
+          quantity: 1,
+          enteredUnitPriceMinor: 100034,
+          gstRateBps: 1800,
+          priceIncludesGst: false,
+        },
+        {
+          description: 'Filter Kit',
+          hsnSac: '0402',
+          uom: 'NOS',
+          quantity: 3,
+          enteredUnitPriceMinor: 99900,
+          gstRateBps: 1800,
+          priceIncludesGst: true,
+        },
+        {
+          description: 'Exempt Item',
+          hsnSac: '',
+          uom: 'NOS',
+          quantity: 1,
+          enteredUnitPriceMinor: 50000,
+          gstRateBps: 0,
+          priceIncludesGst: false,
+        },
+      ],
+    });
+
+    const saved = await Invoice.create({
+      businessId: business._id,
+      invoiceType: 'GST',
+      invoiceNumber: null,
+      invoiceDate: new Date('2026-12-05'),
+      customerId: customer._id,
+      supplyType: 'INTRA_STATE',
+      items: calc.items,
+      totals: calc.totals,
+      amountInWords: calc.amountInWords,
+      gstMetadata: calc.gstMetadata,
+      paymentSummary: {
+        paidAmountMinor: 0,
+        dueAmountMinor: calc.totals.grandTotalMinor,
+        status: 'UNPAID',
+      },
+      createdBy: userId,
+    });
+
+    expect(saved.totals.roundingMinor).toBe(-40);
+    expect(saved.totals.gstSummary).toHaveLength(2);
+    expect(saved.gstMetadata?.totalTaxInWords).toBe(calc.gstMetadata.totalTaxInWords);
+    expect(saved.items[1].enteredUnitPriceMinor).toBe(99900);
+    expect(saved.items[1].unitPriceMinor).toBe(84661);
+    expect(saved.items[1].hsnSac).toBe('0402');
+
+    // Recalculate from stored original inputs -> must match identically
+    const roundTrip = GstInvoiceCalculationService.calculate({
+      supplyType: saved.supplyType!,
+      items: saved.items.map((it: any) => ({
+        productId: it.productId ? it.productId.toString() : null,
+        type: it.type,
+        description: it.description,
+        hsnSac: it.hsnSac,
+        uom: it.uom,
+        quantity: it.quantity,
+        enteredUnitPriceMinor: it.enteredUnitPriceMinor!,
+        gstRateBps: it.gstRateBps!,
+        priceIncludesGst: it.priceIncludesGst!,
+      })),
+    });
+
+    expect(roundTrip.totals).toEqual(calc.totals);
+    expect(roundTrip.amountInWords).toBe(calc.amountInWords);
+    expect(roundTrip.gstMetadata).toEqual(calc.gstMetadata);
   });
 });
