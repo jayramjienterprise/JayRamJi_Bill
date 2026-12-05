@@ -4,12 +4,14 @@ export interface IBusiness extends Document {
   name: string;
   legalName: string | null;
   displayName: string | null;
+  tagline: string | null;
   address: {
     line1: string;
     line2: string | null;
     displayAddress?: string | null;
     city: string | null;
     state: string | null;
+    stateCode?: string | null;
     postalCode: string | null;
     country: string;
   };
@@ -34,6 +36,7 @@ export interface IBusiness extends Document {
   invoiceSettings: {
     invoiceTitle: string;
     prefix: string;
+    gstPrefix?: string | null;
     defaultCurrency: 'INR';
     defaultPaymentTerms: string | null;
     defaultTaxMode: 'NONE' | 'EXCLUSIVE' | 'INCLUSIVE';
@@ -53,12 +56,14 @@ const BusinessSchema = new Schema<IBusiness>(
     name: { type: String, required: true, trim: true },
     legalName: { type: String, default: null, trim: true },
     displayName: { type: String, default: null, trim: true },
+    tagline: { type: String, default: null, trim: true },
     address: {
       line1: { type: String, required: true, trim: true },
       line2: { type: String, default: null, trim: true },
       displayAddress: { type: String, default: null, trim: true },
       city: { type: String, default: null, trim: true },
       state: { type: String, default: null, trim: true },
+      stateCode: { type: String, default: null, trim: true },
       postalCode: { type: String, default: null, trim: true },
       country: { type: String, required: true, default: 'India', trim: true },
     },
@@ -83,6 +88,19 @@ const BusinessSchema = new Schema<IBusiness>(
     invoiceSettings: {
       invoiceTitle: { type: String, required: true, default: 'TAX INVOICE' },
       prefix: { type: String, required: true, default: 'JRE' },
+      gstPrefix: {
+        type: String,
+        default: null,
+        trim: true,
+        uppercase: true,
+        validate: {
+          validator: (v: string | null | undefined) => {
+            if (v === null || v === undefined || v === '') return true;
+            return /^[A-Z0-9][A-Z0-9-]*$/.test(v) && !v.endsWith('-') && v.length <= 9;
+          },
+          message: 'gstPrefix must be uppercase alphanumeric/hyphen, max 9 characters (so prefix + -000000 fits 16 chars)',
+        },
+      },
       defaultCurrency: { type: String, required: true, default: 'INR', enum: ['INR'] },
       defaultPaymentTerms: { type: String, default: null },
       defaultTaxMode: {

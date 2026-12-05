@@ -12,6 +12,7 @@ export interface ICustomer extends Document {
     line2: string | null;
     city: string | null;
     state: string | null;
+    stateCode?: string | null;
     postalCode: string | null;
     country: string;
   };
@@ -65,6 +66,11 @@ const CustomerSchema = new Schema<ICustomer>(
       state: {
         type: String,
         default: null,
+      },
+      stateCode: {
+        type: String,
+        default: null,
+        trim: true,
       },
       postalCode: {
         type: String,

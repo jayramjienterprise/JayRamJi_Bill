@@ -141,6 +141,16 @@ export async function downloadPublicInvoicePdf(req: Request, res: Response, next
       return next(new AppError('This bill link has expired', 400, 'PUBLIC_LINK_EXPIRED'));
     }
 
+    if (invoice.invoiceType === 'GST') {
+      return next(
+        new AppError(
+          'GST invoice PDF rendering is not enabled yet',
+          400,
+          'INVALID_INVOICE_TYPE'
+        )
+      );
+    }
+
     const assetData = await resolveInvoiceAssets(invoice);
     const renderData = buildPublicRenderData(invoice, assetData);
     const { pdfBuffer } = await DocumentGenerationService.generateBuffers(renderData as any);
@@ -173,6 +183,16 @@ export async function downloadPublicInvoicePng(req: Request, res: Response, next
 
     if (invoice.publicAccess.expiresAt && new Date() > invoice.publicAccess.expiresAt) {
       return next(new AppError('This bill link has expired', 400, 'PUBLIC_LINK_EXPIRED'));
+    }
+
+    if (invoice.invoiceType === 'GST') {
+      return next(
+        new AppError(
+          'GST invoice image rendering is not enabled yet',
+          400,
+          'INVALID_INVOICE_TYPE'
+        )
+      );
     }
 
     const assetData = await resolveInvoiceAssets(invoice);

@@ -18,6 +18,18 @@ import { DocumentGenerationService } from '../../services/DocumentGenerationServ
 import { cloudinary, isCloudinaryConfigured } from '../../services/cloudinary';
 import { AppError } from '../../middleware/errorHandler';
 
+const NORMAL_INVOICE_FILTER = { invoiceType: { $ne: 'GST' } };
+
+function assertNormalInvoice(invoice: { invoiceType?: string | null }): void {
+  if (invoice.invoiceType === 'GST') {
+    throw new AppError(
+      'GST invoices cannot be processed through normal invoice endpoints',
+      400,
+      'INVALID_INVOICE_TYPE'
+    );
+  }
+}
+
 // Zod schemas for validation
 const DiscountSchema = z.object({
   type: z.enum(['NONE', 'FIXED', 'PERCENTAGE']),
@@ -175,6 +187,7 @@ export async function getNextInvoiceNumber(req: Request, res: Response, next: Ne
 
     const existingInvoices = await Invoice.find({
       businessId: req.businessId,
+      ...NORMAL_INVOICE_FILTER,
       invoiceNumber: { $ne: null },
     }).select('invoiceNumber');
 
@@ -254,6 +267,16 @@ export async function checkInvoiceNumberAvailability(req: Request, res: Response
 
 export async function createInvoiceDraft(req: Request, res: Response, next: NextFunction) {
   try {
+    if (req.body?.invoiceType !== undefined && req.body.invoiceType !== 'NORMAL') {
+      return next(
+        new AppError(
+          'Normal invoice endpoint only supports NORMAL invoiceType',
+          400,
+          'INVALID_INVOICE_TYPE'
+        )
+      );
+    }
+
     const bodyResult = CreateInvoiceSchema.safeParse(req.body);
     if (!bodyResult.success) {
       return next(new AppError(bodyResult.error.errors[0].message, 400, 'VALIDATION_ERROR'));
@@ -352,6 +375,7 @@ export async function createInvoiceDraft(req: Request, res: Response, next: Next
     // Create draft document
     const newInvoice = new Invoice({
       businessId: req.businessId,
+      invoiceType: 'NORMAL',
       invoiceNumber: assignedInvoiceNumber,
       invoiceDate: new Date(invoiceDate),
       status: 'DRAFT',
@@ -422,6 +446,18 @@ export async function updateInvoice(req: Request, res: Response, next: NextFunct
 
     if (!invoice) {
       return next(new AppError('Invoice not found', 404, 'NOT_FOUND'));
+    }
+
+    assertNormalInvoice(invoice);
+
+    if (req.body?.invoiceType !== undefined && req.body.invoiceType !== (invoice.invoiceType || 'NORMAL')) {
+      return next(
+        new AppError(
+          'invoiceType is immutable and cannot be changed',
+          400,
+          'IMMUTABLE_INVOICE_TYPE'
+        )
+      );
     }
 
     const bodyResult = UpdateInvoiceSchema.safeParse(req.body);
@@ -816,6 +852,8 @@ export async function deleteInvoiceDraft(req: Request, res: Response, next: Next
       return next(new AppError('Invoice not found', 404, 'NOT_FOUND'));
     }
 
+    assertNormalInvoice(invoice);
+
     if (invoice.status !== 'DRAFT') {
       return next(new AppError('Only draft invoices can be deleted', 400, 'INVOICE_NOT_EDITABLE'));
     }
@@ -838,7 +876,7 @@ export async function listInvoices(req: Request, res: Response, next: NextFuncti
     limit = Math.min(100, Math.max(1, limit));
     const skip = (page - 1) * limit;
 
-    const filter: any = { businessId: req.businessId };
+    const filter: any = { businessId: req.businessId, ...NORMAL_INVOICE_FILTER };
 
     if (req.query.status) {
       filter.status = req.query.status;
@@ -944,6 +982,16 @@ export async function listInvoices(req: Request, res: Response, next: NextFuncti
 // Preview calculation handler without storing in database
 export async function calculatePreview(req: Request, res: Response, next: NextFunction) {
   try {
+    if (req.body?.invoiceType !== undefined && req.body.invoiceType !== 'NORMAL') {
+      return next(
+        new AppError(
+          'Normal invoice calculation endpoint only supports NORMAL invoiceType',
+          400,
+          'INVALID_INVOICE_TYPE'
+        )
+      );
+    }
+
     const bodyResult = CalculatePreviewSchema.safeParse(req.body);
     if (!bodyResult.success) {
       return next(new AppError(bodyResult.error.errors[0].message, 400, 'VALIDATION_ERROR'));
@@ -996,6 +1044,8 @@ export async function getInvoicePreviewData(req: Request, res: Response, next: N
     if (!invoice) {
       return next(new AppError('Invoice not found', 404, 'NOT_FOUND'));
     }
+
+    assertNormalInvoice(invoice);
 
     let customerData: any = {};
     let businessData: any = {};
@@ -1101,6 +1151,7 @@ async function triggerBackgroundDocGen(businessId: string, invoiceId: string) {
   try {
     const invoice = await Invoice.findById(invoiceId);
     if (!invoice) return;
+    if (invoice.invoiceType === 'GST') return;
 
     const renderItems = invoice.items.map((item: any, idx: number) => ({
       serialNumber: idx + 1,
@@ -1238,6 +1289,8 @@ export async function finalizeInvoice(req: Request, res: Response, next: NextFun
       if (!invoice) {
         throw new AppError('Invoice not found', 404, 'NOT_FOUND');
       }
+
+      assertNormalInvoice(invoice);
 
       if (invoice.status !== 'DRAFT') {
         throw new AppError('Only draft invoices can be finalized', 400, 'BAD_REQUEST');
@@ -1411,6 +1464,7 @@ export async function finalizeInvoice(req: Request, res: Response, next: NextFun
 
         const existingInvoices = await Invoice.find({
           businessId: req.businessId,
+          ...NORMAL_INVOICE_FILTER,
           invoiceNumber: { $ne: null },
         }).select('invoiceNumber').session(session);
 
@@ -1713,6 +1767,8 @@ export async function cancelInvoice(req: Request, res: Response, next: NextFunct
         throw new AppError('Invoice not found', 404, 'NOT_FOUND');
       }
 
+      assertNormalInvoice(invoice);
+
       if (invoice.status === 'CANCELLED') {
         throw new AppError('Invoice is already cancelled', 400, 'BAD_REQUEST');
       }
@@ -1768,6 +1824,8 @@ export async function retrySnapshotGeneration(req: Request, res: Response, next:
     if (!invoice) {
       return next(new AppError('Invoice not found', 404, 'NOT_FOUND'));
     }
+
+    assertNormalInvoice(invoice);
 
     if (invoice.status === 'DRAFT') {
       return next(new AppError('Cannot generate document snapshots for draft invoices', 400, 'BAD_REQUEST'));
@@ -1886,6 +1944,8 @@ export async function downloadInvoiceFile(req: Request, res: Response, next: Nex
     if (!invoice) {
       return next(new AppError('Invoice not found', 404, 'NOT_FOUND'));
     }
+
+    assertNormalInvoice(invoice);
 
     let customerData: any = {};
     let businessData: any = {};
