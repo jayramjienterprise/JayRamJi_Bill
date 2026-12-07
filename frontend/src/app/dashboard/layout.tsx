@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   BarChart3,
   FileText,
+  ReceiptText,
   Users,
   Package,
   Palette,
@@ -181,6 +182,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       icon: FileText,
       subItems: [
         { href: '/dashboard/invoices', label: 'Invoices', icon: FileText },
+        { href: '/dashboard/gst-invoices', label: 'GST Invoices', icon: ReceiptText },
         { href: '/dashboard/customers', label: 'Customers', icon: Users },
         { href: '/dashboard/services', label: 'Products / Services', icon: Package },
         { href: '/dashboard/analytics', label: 'Sales Analytics', icon: BarChart3 },

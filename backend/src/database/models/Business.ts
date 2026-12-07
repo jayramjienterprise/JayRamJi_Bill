@@ -37,6 +37,7 @@ export interface IBusiness extends Document {
     invoiceTitle: string;
     prefix: string;
     gstPrefix?: string | null;
+    gstNumberPadding?: number;
     defaultCurrency: 'INR';
     defaultPaymentTerms: string | null;
     defaultTaxMode: 'NONE' | 'EXCLUSIVE' | 'INCLUSIVE';
@@ -96,10 +97,16 @@ const BusinessSchema = new Schema<IBusiness>(
         validate: {
           validator: (v: string | null | undefined) => {
             if (v === null || v === undefined || v === '') return true;
-            return /^[A-Z0-9][A-Z0-9-]*$/.test(v) && !v.endsWith('-') && v.length <= 9;
+            return /^[A-Z0-9]+(?:[ -][A-Z0-9]+)*$/.test(v) && v.length <= 9;
           },
-          message: 'gstPrefix must be uppercase alphanumeric/hyphen, max 9 characters (so prefix + -000000 fits 16 chars)',
+          message: 'gstPrefix must be uppercase alphanumeric with optional single spaces/hyphens, max 9 characters',
         },
+      },
+      gstNumberPadding: {
+        type: Number,
+        default: 6,
+        min: 4,
+        max: 6,
       },
       defaultCurrency: { type: String, required: true, default: 'INR', enum: ['INR'] },
       defaultPaymentTerms: { type: String, default: null },

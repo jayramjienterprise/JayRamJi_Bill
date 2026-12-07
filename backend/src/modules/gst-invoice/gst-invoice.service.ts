@@ -24,6 +24,7 @@ import {
   CreateGstInvoiceInput,
   FinalizeGstInvoiceInput,
   GstBankSnapshotDto,
+  GstCustomerSnapshotInput,
   GstDraftPaymentInput,
   GstInvoiceItemInput,
   GstPlaceOfSupplyInput,
@@ -194,6 +195,81 @@ function buildCustomerSnapshot(customer: ICustomer | null, posStateCode: string 
     taxProfile: {
       gstin: customer.taxProfile?.gstin ? customer.taxProfile.gstin.trim().toUpperCase() : null,
       pan: customer.taxProfile?.pan || null,
+    },
+  };
+}
+
+function mergeCustomerSnapshotOverride(
+  baseSnapshot: Record<string, any>,
+  override?: GstCustomerSnapshotInput | null
+): Record<string, any> {
+  if (!override) {
+    return baseSnapshot;
+  }
+
+  const nextStateCode =
+    override.address?.stateCode !== undefined
+      ? normalizeStateCode(override.address.stateCode)
+      : baseSnapshot.address?.stateCode || null;
+
+  const nextGstin =
+    override.taxProfile?.gstin !== undefined
+      ? normalizeGstin(override.taxProfile.gstin, 'Customer')
+      : baseSnapshot.taxProfile?.gstin || null;
+
+  if (nextStateCode && nextGstin && nextStateCode !== nextGstin.slice(0, 2)) {
+    throw new AppError(
+      `Customer address stateCode (${nextStateCode}) conflicts with customer GSTIN state prefix (${nextGstin.slice(0, 2)})`,
+      400,
+      'CUSTOMER_STATE_CODE_MISMATCH'
+    );
+  }
+
+  return {
+    name: override.name?.trim() || baseSnapshot.name || 'Customer',
+    contact: {
+      phone:
+        override.contact?.phone !== undefined
+          ? override.contact.phone?.trim() || null
+          : baseSnapshot.contact?.phone || null,
+      email:
+        override.contact?.email !== undefined
+          ? override.contact.email?.trim() || null
+          : baseSnapshot.contact?.email || null,
+    },
+    address: {
+      line1:
+        override.address?.line1 !== undefined
+          ? override.address.line1?.trim() || null
+          : baseSnapshot.address?.line1 || null,
+      line2:
+        override.address?.line2 !== undefined
+          ? override.address.line2?.trim() || null
+          : baseSnapshot.address?.line2 || null,
+      city:
+        override.address?.city !== undefined
+          ? override.address.city?.trim() || null
+          : baseSnapshot.address?.city || null,
+      state:
+        override.address?.state !== undefined
+          ? override.address.state?.trim() || null
+          : baseSnapshot.address?.state || null,
+      stateCode: nextStateCode,
+      postalCode:
+        override.address?.postalCode !== undefined
+          ? override.address.postalCode?.trim() || null
+          : baseSnapshot.address?.postalCode || null,
+      country:
+        override.address?.country !== undefined
+          ? override.address.country?.trim() || 'India'
+          : baseSnapshot.address?.country || 'India',
+    },
+    taxProfile: {
+      gstin: nextGstin,
+      pan:
+        override.taxProfile?.pan !== undefined
+          ? override.taxProfile.pan?.trim().toUpperCase() || null
+          : baseSnapshot.taxProfile?.pan || null,
     },
   };
 }
@@ -886,13 +962,14 @@ export class GstInvoiceService {
     const financialYear = deriveIndianFinancialYear(invoiceDate);
 
     const { business, supplierStateCode, supplierGstin } = await resolveSupplierContext(businessId, false);
-    const { placeOfSupply, supplyType, customerSnapshot } = await resolveCustomerAndSupplyContext({
+    const { placeOfSupply, supplyType, customerSnapshot: baseCustomerSnapshot } = await resolveCustomerAndSupplyContext({
       businessId,
       supplierStateCode,
       customerId: input.customerId || null,
       explicitPlaceOfSupply: input.placeOfSupply || null,
       requireCustomer: false,
     });
+    const customerSnapshot = mergeCustomerSnapshotOverride(baseCustomerSnapshot, input.customerSnapshot);
 
     const { selectedBankAccountId, bankAccountSnapshot } = await resolveBankSnapshot(
       businessId,
@@ -1019,8 +1096,20 @@ export class GstInvoiceService {
 
     if (query.from || query.to) {
       filter.invoiceDate = {};
-      if (query.from) filter.invoiceDate.$gte = new Date(query.from);
-      if (query.to) filter.invoiceDate.$lte = new Date(query.to);
+      if (query.from) {
+        const trimmedFrom = query.from.trim();
+        const normalizedFrom = /^\d{4}-\d{2}-\d{2}$/.test(trimmedFrom)
+          ? `${trimmedFrom}T00:00:00.000+05:30`
+          : trimmedFrom;
+        filter.invoiceDate.$gte = new Date(normalizedFrom);
+      }
+      if (query.to) {
+        const trimmedTo = query.to.trim();
+        const normalizedTo = /^\d{4}-\d{2}-\d{2}$/.test(trimmedTo)
+          ? `${trimmedTo}T23:59:59.999+05:30`
+          : trimmedTo;
+        filter.invoiceDate.$lte = new Date(normalizedTo);
+      }
     }
 
     if (query.search) {
@@ -1029,6 +1118,7 @@ export class GstInvoiceService {
       filter.$or = [
         { invoiceNumber: regex },
         { 'customerSnapshot.name': regex },
+        { 'customerSnapshot.contact.phone': regex },
         { 'customerSnapshot.taxProfile.gstin': regex },
         { 'items.hsnSac': regex },
       ];
@@ -1170,6 +1260,11 @@ export class GstInvoiceService {
         roundingMinor: invoice.totals?.roundingMinor || 0,
         grandTotalMinor: invoice.totals?.grandTotalMinor || 0,
         currency: 'INR',
+        taxes: (invoice.totals?.taxes || []).map((t) => ({
+          type: t.type as 'CGST' | 'SGST' | 'IGST',
+          rateBps: t.rateBps,
+          amountMinor: t.amountMinor,
+        })),
       },
       paymentSummary: {
         paidAmountMinor: invoice.paymentSummary?.paidAmountMinor || 0,
@@ -1227,6 +1322,7 @@ export class GstInvoiceService {
       const hasRestrictedChanges =
         updates.items !== undefined ||
         updates.customerId !== undefined ||
+        updates.customerSnapshot !== undefined ||
         updates.placeOfSupply !== undefined ||
         updates.invoiceDate !== undefined ||
         updates.selectedBankAccountId !== undefined;
@@ -1297,6 +1393,10 @@ export class GstInvoiceService {
       nextCustomerSnapshot = resolvedSupply.customerSnapshot;
       nextPlaceOfSupply = resolvedSupply.placeOfSupply;
       nextSupplyType = resolvedSupply.supplyType;
+    }
+
+    if (updates.customerSnapshot) {
+      nextCustomerSnapshot = mergeCustomerSnapshotOverride(nextCustomerSnapshot || {}, updates.customerSnapshot);
     }
 
     const posChanged =
@@ -1646,13 +1746,18 @@ export class GstInvoiceService {
       // 2. Validate ALL preconditions BEFORE allocating GST sequence number
       const { business, supplierStateCode, supplierGstin } = await resolveSupplierContext(businessId, true);
 
-      const { customer, placeOfSupply, supplyType, customerSnapshot } = await resolveCustomerAndSupplyContext({
+      const { customer, placeOfSupply, supplyType, customerSnapshot: resolvedCustomerSnapshot } = await resolveCustomerAndSupplyContext({
         businessId,
         supplierStateCode,
         customerId: lockedDraft.customerId ? lockedDraft.customerId.toString() : null,
         explicitPlaceOfSupply: lockedDraft.placeOfSupply || null,
         requireCustomer: true,
       });
+
+      const customerSnapshot =
+        lockedDraft.customerSnapshot && lockedDraft.customerSnapshot.name
+          ? mergeCustomerSnapshotOverride(resolvedCustomerSnapshot, lockedDraft.customerSnapshot as GstCustomerSnapshotInput)
+          : resolvedCustomerSnapshot;
 
       const effectiveBankAccountId =
         input.selectedBankAccountId !== undefined

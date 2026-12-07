@@ -15,7 +15,6 @@ export const GST_PROTECTED_FIELDS = [
   'financialYear',
   'supplyType',
   'businessSnapshot',
-  'customerSnapshot',
   'assetSnapshot',
   'bankAccountSnapshot',
   'totals',
@@ -223,6 +222,48 @@ export const paymentIdParamSchema = z.object({
   }),
 });
 
+const nullableTrimmedStr = (max = 200) =>
+  z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+    z.string().trim().max(max).nullable().optional()
+  );
+
+const customerSnapshotOverrideSchema = z
+  .object({
+    name: z.preprocess(
+      (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+      z.string().trim().min(1).max(200).optional()
+    ),
+    contact: z
+      .object({
+        phone: nullableTrimmedStr(40),
+        email: nullableTrimmedStr(160),
+      })
+      .optional(),
+    address: z
+      .object({
+        line1: nullableTrimmedStr(250),
+        line2: nullableTrimmedStr(250),
+        city: nullableTrimmedStr(120),
+        state: nullableTrimmedStr(120),
+        stateCode: z.preprocess(
+          (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+          z.string().trim().regex(STATE_CODE_REGEX, 'customerSnapshot.address.stateCode must be a 2-digit GST state code').nullable().optional()
+        ),
+        postalCode: nullableTrimmedStr(20),
+        country: nullableTrimmedStr(80),
+      })
+      .optional(),
+    taxProfile: z
+      .object({
+        gstin: nullableTrimmedStr(15),
+        pan: nullableTrimmedStr(10),
+      })
+      .optional(),
+  })
+  .nullable()
+  .optional();
+
 export const calculateGstPreviewSchema = z.object({
   body: z
     .object({
@@ -230,6 +271,7 @@ export const calculateGstPreviewSchema = z.object({
         (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
         objectIdSchema.nullable().optional()
       ),
+      customerSnapshot: customerSnapshotOverrideSchema,
       placeOfSupply: placeOfSupplySchema.nullable().optional(),
       items: z.array(gstItemSchema).min(1, 'At least one item is required for GST calculation').max(200),
     })
@@ -245,6 +287,7 @@ export const createGstInvoiceSchema = z.object({
         (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
         objectIdSchema.nullable().optional()
       ),
+      customerSnapshot: customerSnapshotOverrideSchema,
       placeOfSupply: placeOfSupplySchema.nullable().optional(),
       selectedBankAccountId: z.preprocess(
         (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
@@ -272,6 +315,7 @@ export const updateGstInvoiceSchema = z.object({
         (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
         objectIdSchema.nullable().optional()
       ),
+      customerSnapshot: customerSnapshotOverrideSchema,
       placeOfSupply: placeOfSupplySchema.nullable().optional(),
       selectedBankAccountId: z.preprocess(
         (v) => (typeof v === 'string' && v.trim() === '' ? null : v),

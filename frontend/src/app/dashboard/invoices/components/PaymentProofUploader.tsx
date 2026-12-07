@@ -14,6 +14,7 @@ interface PaymentProofUploaderProps {
   };
   invoiceId?: string;
   disabled?: boolean;
+  onDirectUpload?: (file: File) => Promise<{ proof: PaymentProof }>;
 }
 
 export default function PaymentProofUploader({
@@ -22,6 +23,7 @@ export default function PaymentProofUploader({
   metadata,
   invoiceId,
   disabled = false,
+  onDirectUpload,
 }: PaymentProofUploaderProps) {
   const [uploadingDevice, setUploadingDevice] = useState(false);
   const [deviceError, setDeviceError] = useState<string | null>(null);
@@ -65,7 +67,7 @@ export default function PaymentProofUploader({
     setDeviceError(null);
 
     try {
-      const res = await apiClient.directUploadProof(file);
+      const res = onDirectUpload ? await onDirectUpload(file) : await apiClient.directUploadProof(file);
       onProofChange(res.proof);
     } catch (err: any) {
       setDeviceError(err.message || 'Failed uploading proof from device');

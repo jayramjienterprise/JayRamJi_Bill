@@ -275,4 +275,70 @@ describe('Phase 1 — GST Numbering Infrastructure, Concurrency & Database Index
       })
     ).resolves.toBeDefined();
   });
+
+  it('supports manual JRE 2627-0003 GST series (internal space, 4-digit pad) and manual series transitions without automatic FY reset', async () => {
+    const manual1 = await GstNumberingService.updateManualSeries({
+      businessId: jreBusiness._id,
+      gstPrefix: 'JRE 2627',
+      nextNumber: 3,
+      padLength: 4,
+    });
+    expect(manual1.prefix).toBe('JRE 2627');
+    expect(manual1.nextInvoiceNumber).toBe('JRE 2627-0003');
+
+    const a1 = await GstNumberingService.allocateNextNumber({ businessId: jreBusiness._id });
+    const a2 = await GstNumberingService.allocateNextNumber({ businessId: jreBusiness._id });
+    expect(a1.invoiceNumber).toBe('JRE 2627-0003');
+    expect(a2.invoiceNumber).toBe('JRE 2627-0004');
+
+    // Record allocated GST invoices so conflict check sees existing prefix numbers
+    await Invoice.create({
+      businessId: jreBusiness._id,
+      invoiceType: 'GST',
+      invoiceNumber: 'JRE 2627-0004',
+      invoiceDate: new Date(),
+      status: 'FINALIZED',
+      items: [],
+      totals: {
+        subtotalMinor: 0,
+        discountMinor: 0,
+        taxableAmountMinor: 0,
+        taxes: [],
+        taxTotalMinor: 0,
+        roundingMinor: 0,
+        grandTotalMinor: 0,
+        currency: 'INR',
+      },
+      paymentSummary: { paidAmountMinor: 0, dueAmountMinor: 0, status: 'UNPAID' },
+      createdBy: userId,
+    });
+
+    // Setting backward counter for the same prefix must fail cleanly with 409
+    await expect(
+      GstNumberingService.updateManualSeries({
+        businessId: jreBusiness._id,
+        gstPrefix: 'JRE 2627',
+        nextNumber: 3,
+        padLength: 4,
+      })
+    ).rejects.toMatchObject({ statusCode: 409, errorCode: 'GST_SERIES_NUMBER_CONFLICT' });
+
+    // Switching manually to a new prefix (e.g. JRE 2728) allows starting cleanly from 0001
+    const manual2 = await GstNumberingService.updateManualSeries({
+      businessId: jreBusiness._id,
+      gstPrefix: 'JRE 2728',
+      nextNumber: 1,
+      padLength: 4,
+    });
+    expect(manual2.nextInvoiceNumber).toBe('JRE 2728-0001');
+    const a3 = await GstNumberingService.allocateNextNumber({ businessId: jreBusiness._id });
+    expect(a3.invoiceNumber).toBe('JRE 2728-0001');
+
+    // Normal sequence remains untouched
+    const normalSeqCount = await InvoiceSequence.countDocuments({
+      businessId: jreBusiness._id,
+      key: NORMAL_SEQUENCE_KEY,
+    });
+    expect(normalSeqCount).toBe(0);
+  });
 });

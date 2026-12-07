@@ -34,10 +34,32 @@ export interface GstDraftPaymentInput {
   } | null;
 }
 
+export interface GstCustomerSnapshotInput {
+  name?: string | null;
+  contact?: {
+    phone?: string | null;
+    email?: string | null;
+  };
+  address?: {
+    line1?: string | null;
+    line2?: string | null;
+    city?: string | null;
+    state?: string | null;
+    stateCode?: string | null;
+    postalCode?: string | null;
+    country?: string | null;
+  };
+  taxProfile?: {
+    gstin?: string | null;
+    pan?: string | null;
+  };
+}
+
 export interface CreateGstInvoiceInput {
   invoiceDate: string | Date;
   dueDate?: string | Date | null;
   customerId?: string | null;
+  customerSnapshot?: GstCustomerSnapshotInput | null;
   placeOfSupply?: GstPlaceOfSupplyInput | null;
   selectedBankAccountId?: string | null;
   items: GstInvoiceItemInput[];
@@ -52,6 +74,7 @@ export interface UpdateGstInvoiceInput {
   invoiceDate?: string | Date;
   dueDate?: string | Date | null;
   customerId?: string | null;
+  customerSnapshot?: GstCustomerSnapshotInput | null;
   placeOfSupply?: GstPlaceOfSupplyInput | null;
   selectedBankAccountId?: string | null;
   items?: GstInvoiceItemInput[];
@@ -143,6 +166,11 @@ export interface GstPreviewDto {
     roundingMinor: number;
     grandTotalMinor: number;
     currency: 'INR';
+    taxes?: Array<{
+      type: 'CGST' | 'SGST' | 'IGST';
+      rateBps: number;
+      amountMinor: number;
+    }>;
   };
   paymentSummary: {
     paidAmountMinor: number;

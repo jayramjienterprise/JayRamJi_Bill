@@ -1,4 +1,36 @@
 import { ApiResponse, Customer, CustomerListResponse, Product, ProductListResponse, Asset, AssetListResponse, Invoice, InvoiceListResponse, InvoiceRevision, PaymentAccount, PaymentProof, PaymentRecord, PaymentMethod } from './types';
+import type {
+  CalculateGstPreviewPayload,
+  CalculateGstPreviewResponse,
+  CreateGstInvoicePayload,
+  FinalizeGstInvoicePayload,
+  GstInvoice,
+  GstInvoiceListParams,
+  GstInvoiceListResponse,
+  GstInvoiceRevision,
+  GstNextNumberResponse,
+  GstPaymentRecord,
+  GstPaymentStatus,
+  GstPreviewDto,
+  RecordGstPaymentPayload,
+  UpdateGstInvoicePayload,
+  UpdateGstSeriesPayload,
+  UpdateGstSeriesResponse,
+} from './gst-invoice.types';
+
+export interface GstRequestOptions {
+  signal?: AbortSignal;
+  businessId?: string;
+  idempotencyKey?: string;
+}
+
+export function createOperationIdempotencyKey(operation: string, targetId?: string): string {
+  const randomSuffix =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return targetId ? `${operation}:${targetId}:${randomSuffix}` : `${operation}:${randomSuffix}`;
+}
 
 // Direct Render backend in production and local express in dev
 const BASE_URL =
@@ -517,6 +549,246 @@ class ApiClient {
 
   public async getOutstandingAnalytics(): Promise<import('./types').AnalyticsOutstanding> {
     return this.get<import('./types').AnalyticsOutstanding>('/analytics/outstanding');
+  }
+
+  private buildRequestOptions(options?: GstRequestOptions): RequestInit {
+    const headers: Record<string, string> = {};
+    if (options?.businessId) {
+      headers['x-business-id'] = options.businessId;
+    }
+    if (options?.idempotencyKey) {
+      headers['Idempotency-Key'] = options.idempotencyKey;
+    }
+    return {
+      signal: options?.signal,
+      headers,
+    };
+  }
+
+  // GST Invoices Module API calls (strictly using /gst-invoices endpoints)
+  public async listGstInvoices(
+    params: GstInvoiceListParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstInvoiceListResponse> {
+    const query = new URLSearchParams();
+    if (params.page) query.append('page', String(params.page));
+    if (params.limit) query.append('limit', String(params.limit));
+    if (params.status) query.append('status', params.status);
+    if (params.paymentStatus) query.append('paymentStatus', params.paymentStatus);
+    if (params.supplyType) query.append('supplyType', params.supplyType);
+    if (params.financialYear) query.append('financialYear', params.financialYear);
+    if (params.customerId) query.append('customerId', params.customerId);
+    if (params.search) query.append('search', params.search);
+    if (params.from) query.append('from', params.from);
+    if (params.to) query.append('to', params.to);
+    if (params.sortBy) query.append('sortBy', params.sortBy);
+    if (params.sortOrder) query.append('sortOrder', params.sortOrder);
+
+    const qs = query.toString();
+    return this.get<GstInvoiceListResponse>(
+      `/gst-invoices${qs ? `?${qs}` : ''}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstInvoice(invoiceId: string, options?: GstRequestOptions): Promise<GstInvoice> {
+    const data = await this.get<{ invoice: GstInvoice }>(
+      `/gst-invoices/${invoiceId}`,
+      this.buildRequestOptions(options)
+    );
+    return data.invoice;
+  }
+
+  public async getNextGstInvoiceNumber(options?: GstRequestOptions): Promise<GstNextNumberResponse> {
+    return this.get<GstNextNumberResponse>('/gst-invoices/number/next', this.buildRequestOptions(options));
+  }
+
+  public async updateGstSeries(
+    payload: UpdateGstSeriesPayload,
+    options?: GstRequestOptions
+  ): Promise<UpdateGstSeriesResponse> {
+    const data = await this.patch<{ series: UpdateGstSeriesResponse }>(
+      '/business/gst-series',
+      payload,
+      this.buildRequestOptions(options)
+    );
+    return data.series;
+  }
+
+  public async getGstInvoicePreview(invoiceId: string, options?: GstRequestOptions): Promise<GstPreviewDto> {
+    const data = await this.get<{ preview: GstPreviewDto }>(
+      `/gst-invoices/${invoiceId}/preview`,
+      this.buildRequestOptions(options)
+    );
+    return data.preview;
+  }
+
+  public async getGstInvoiceRevisions(
+    invoiceId: string,
+    options?: GstRequestOptions
+  ): Promise<GstInvoiceRevision[]> {
+    const data = await this.get<{ revisions: GstInvoiceRevision[] }>(
+      `/gst-invoices/${invoiceId}/revisions`,
+      this.buildRequestOptions(options)
+    );
+    return data.revisions;
+  }
+
+  public async getGstInvoicePayments(
+    invoiceId: string,
+    options?: GstRequestOptions
+  ): Promise<{
+    payments: GstPaymentRecord[];
+    paymentSummary: { paidAmountMinor: number; dueAmountMinor: number; status: GstPaymentStatus };
+  }> {
+    return this.get<{
+      payments: GstPaymentRecord[];
+      paymentSummary: { paidAmountMinor: number; dueAmountMinor: number; status: GstPaymentStatus };
+    }>(`/gst-invoices/${invoiceId}/payments`, this.buildRequestOptions(options));
+  }
+
+  public async calculateGstInvoice(
+    payload: CalculateGstPreviewPayload,
+    options?: GstRequestOptions
+  ): Promise<CalculateGstPreviewResponse> {
+    return this.post<CalculateGstPreviewResponse>(
+      '/gst-invoices/calculate',
+      payload,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async createGstInvoice(
+    payload: CreateGstInvoicePayload,
+    options?: GstRequestOptions
+  ): Promise<GstInvoice> {
+    const effectiveOptions: GstRequestOptions = {
+      ...options,
+      idempotencyKey: options?.idempotencyKey || createOperationIdempotencyKey('gst-create'),
+    };
+    const data = await this.post<{ invoice: GstInvoice }>(
+      '/gst-invoices',
+      payload,
+      this.buildRequestOptions(effectiveOptions)
+    );
+    return data.invoice;
+  }
+
+  public async updateGstInvoice(
+    invoiceId: string,
+    payload: UpdateGstInvoicePayload,
+    options?: GstRequestOptions
+  ): Promise<{ invoice: GstInvoice; revisionNumber: number; warning?: string }> {
+    const effectiveOptions: GstRequestOptions = {
+      ...options,
+      idempotencyKey: options?.idempotencyKey || createOperationIdempotencyKey('gst-update', invoiceId),
+    };
+    return this.patch<{ invoice: GstInvoice; revisionNumber: number; warning?: string }>(
+      `/gst-invoices/${invoiceId}`,
+      payload,
+      this.buildRequestOptions(effectiveOptions)
+    );
+  }
+
+  public async finalizeGstInvoice(
+    invoiceId: string,
+    payload: FinalizeGstInvoicePayload = {},
+    options?: GstRequestOptions
+  ): Promise<{ invoice: GstInvoice; preview: GstPreviewDto }> {
+    const effectiveOptions: GstRequestOptions = {
+      ...options,
+      idempotencyKey: options?.idempotencyKey || createOperationIdempotencyKey('gst-finalize', invoiceId),
+    };
+    return this.post<{ invoice: GstInvoice; preview: GstPreviewDto }>(
+      `/gst-invoices/${invoiceId}/finalize`,
+      payload,
+      this.buildRequestOptions(effectiveOptions)
+    );
+  }
+
+  public async deleteGstInvoiceDraft(
+    invoiceId: string,
+    options?: GstRequestOptions
+  ): Promise<{ deletedId: string }> {
+    return this.delete<{ deletedId: string }>(
+      `/gst-invoices/${invoiceId}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async cancelGstInvoice(
+    invoiceId: string,
+    reason: string,
+    options?: GstRequestOptions
+  ): Promise<{
+    invoice: {
+      id: string;
+      invoiceNumber: string | null;
+      status: 'CANCELLED';
+      cancellationReason: string;
+      cancelledAt: string;
+    };
+  }> {
+    return this.post<{
+      invoice: {
+        id: string;
+        invoiceNumber: string | null;
+        status: 'CANCELLED';
+        cancellationReason: string;
+        cancelledAt: string;
+      };
+    }>(`/gst-invoices/${invoiceId}/cancel`, { reason }, this.buildRequestOptions(options));
+  }
+
+  public async recordGstPayment(
+    invoiceId: string,
+    payload: RecordGstPaymentPayload,
+    options?: GstRequestOptions
+  ): Promise<{
+    payment: GstPaymentRecord;
+    paymentSummary: { paidAmountMinor: number; dueAmountMinor: number; status: GstPaymentStatus };
+  }> {
+    const effectiveOptions: GstRequestOptions = {
+      ...options,
+      idempotencyKey: options?.idempotencyKey || createOperationIdempotencyKey('gst-payment', invoiceId),
+    };
+    return this.post<{
+      payment: GstPaymentRecord;
+      paymentSummary: { paidAmountMinor: number; dueAmountMinor: number; status: GstPaymentStatus };
+    }>(`/gst-invoices/${invoiceId}/payments`, payload, this.buildRequestOptions(effectiveOptions));
+  }
+
+  public async reverseGstPayment(
+    invoiceId: string,
+    paymentId: string,
+    reason?: string,
+    options?: GstRequestOptions
+  ): Promise<{
+    payment: GstPaymentRecord;
+    paymentSummary: { paidAmountMinor: number; dueAmountMinor: number; status: GstPaymentStatus };
+  }> {
+    return this.post<{
+      payment: GstPaymentRecord;
+      paymentSummary: { paidAmountMinor: number; dueAmountMinor: number; status: GstPaymentStatus };
+    }>(
+      `/gst-invoices/${invoiceId}/payments/${paymentId}/reverse`,
+      reason ? { reason } : {},
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async uploadGstPaymentProof(
+    invoiceId: string,
+    file: File,
+    options?: GstRequestOptions
+  ): Promise<{ proof: PaymentProof }> {
+    const formData = new FormData();
+    formData.append('file', file);
+    return this.post<{ proof: PaymentProof }>(
+      `/gst-invoices/${invoiceId}/payments/proof`,
+      formData,
+      this.buildRequestOptions(options)
+    );
   }
 
   // Sharing Module API calls

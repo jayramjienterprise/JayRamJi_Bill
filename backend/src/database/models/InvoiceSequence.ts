@@ -5,6 +5,7 @@ export interface IInvoiceSequence extends Document {
   key: string;
   prefix: string;
   nextNumber: number;
+  padLength?: number;
   updatedAt: Date;
 }
 
@@ -14,6 +15,7 @@ const InvoiceSequenceSchema = new Schema<IInvoiceSequence>(
     key: { type: String, required: true, default: 'INVOICE' },
     prefix: { type: String, required: true },
     nextNumber: { type: Number, required: true, default: 1 },
+    padLength: { type: Number, default: 6, min: 4, max: 6 },
   },
   { timestamps: { createdAt: false, updatedAt: true } }
 );

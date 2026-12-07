@@ -14,6 +14,11 @@ const customerAddressSchema = z.object({
   line2: z.string().nullable().optional(),
   city: z.string().nullable().optional(),
   state: z.string().nullable().optional(),
+  stateCode: z
+    .preprocess(
+      (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+      z.string().trim().regex(/^\d{2}$/, 'State code must be a 2-digit GST state code').nullable().optional()
+    ),
   postalCode: z.string().nullable().optional(),
   country: z.string().default('India'),
 });

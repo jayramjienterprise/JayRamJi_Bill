@@ -27,6 +27,7 @@ export interface Customer {
     line2: string | null;
     city: string | null;
     state: string | null;
+    stateCode?: string | null;
     postalCode: string | null;
     country: string;
   };
@@ -543,4 +544,6 @@ export interface ConditionPreset {
   createdAt?: string;
   updatedAt?: string;
 }
+
+export * from './gst-invoice.types';
 

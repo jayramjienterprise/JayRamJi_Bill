@@ -85,6 +85,12 @@ const updatePaymentSettingsSchema = z.object({
   defaultPaymentStatus: z.enum(['UNPAID']),
 });
 
+const updateGstSeriesSchema = z.object({
+  gstPrefix: z.string().trim().min(1, 'GST prefix is required'),
+  nextNumber: z.coerce.number().int().min(1, 'Starting number must be at least 1').max(999999),
+  padLength: z.coerce.number().int().min(4).max(6).optional(),
+});
+
 /**
  * Fetches the current business workspace details
  */
@@ -276,6 +282,34 @@ export async function updatePaymentSettings(
       success: true,
       data: {
         paymentSettings: business.paymentSettings,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Manually updates the active GST invoice series prefix, sequence start number, and padding.
+ */
+export async function updateGstSeries(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const validated = updateGstSeriesSchema.parse(req.body);
+    const result = await GstNumberingService.updateManualSeries({
+      businessId: req.businessId!,
+      gstPrefix: validated.gstPrefix,
+      nextNumber: validated.nextNumber,
+      padLength: validated.padLength,
+    });
+
+    res.status(200).json({
+      success: true,
+      data: {
+        series: result,
       },
     });
   } catch (error) {

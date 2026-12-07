@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useDashboard } from '../layout';
 import { apiClient } from '../../../lib/api/client';
+import { INDIAN_GST_STATES } from '../../../lib/utils/indianStates';
 import PaymentAccountsManager from './components/PaymentAccountsManager';
 
 export default function SettingsPage() {
@@ -19,12 +20,14 @@ export default function SettingsPage() {
     name: '',
     legalName: '',
     displayName: '',
+    tagline: '',
     address: {
       line1: '',
       line2: '',
       displayAddress: '',
       city: '',
       state: '',
+      stateCode: '',
       postalCode: '',
       country: 'India',
     },
@@ -37,6 +40,7 @@ export default function SettingsPage() {
   const [invoiceDefaults, setInvoiceDefaults] = useState({
     invoiceTitle: 'TAX INVOICE',
     prefix: 'JRE',
+    gstPrefix: '',
     defaultCurrency: 'INR' as const,
     defaultPaymentTerms: '',
     defaultTaxMode: 'NONE' as const,
@@ -45,6 +49,15 @@ export default function SettingsPage() {
 
   const [paymentDefaults, setPaymentDefaults] = useState({
     defaultPaymentStatus: 'UNPAID' as const,
+  });
+
+  // Manual GST Series control (prefix, starting sequence, padding)
+  const [gstSeriesForm, setGstSeriesForm] = useState({
+    gstPrefix: 'JRE 2627',
+    nextNumberInput: '3',
+    padLength: 4,
+    currentNextNumberPreview: '',
+    isInitialized: false,
   });
 
   async function fetchBusinessSettings() {
@@ -60,12 +73,14 @@ export default function SettingsPage() {
         name: b.name || '',
         legalName: b.legalName || '',
         displayName: b.displayName || '',
+        tagline: b.tagline || '',
         address: {
           line1: b.address?.line1 || '',
           line2: b.address?.line2 || '',
           displayAddress: b.address?.displayAddress || '',
           city: b.address?.city || '',
           state: b.address?.state || '',
+          stateCode: b.address?.stateCode || '',
           postalCode: b.address?.postalCode || '',
           country: b.address?.country || 'India',
         },
@@ -92,6 +107,7 @@ export default function SettingsPage() {
       setInvoiceDefaults({
         invoiceTitle: b.invoiceSettings?.invoiceTitle || 'TAX INVOICE',
         prefix: b.invoiceSettings?.prefix || 'JRE',
+        gstPrefix: b.invoiceSettings?.gstPrefix || '',
         defaultCurrency: b.invoiceSettings?.defaultCurrency || 'INR',
         defaultPaymentTerms: b.invoiceSettings?.defaultPaymentTerms || '',
         defaultTaxMode: b.invoiceSettings?.defaultTaxMode || 'NONE',
@@ -101,6 +117,25 @@ export default function SettingsPage() {
       setPaymentDefaults({
         defaultPaymentStatus: b.paymentSettings?.defaultPaymentStatus || 'UNPAID',
       });
+
+      try {
+        const nextNumRes = await apiClient.getNextGstInvoiceNumber({
+          businessId: activeBusinessId,
+        });
+        setGstSeriesForm({
+          gstPrefix: b.invoiceSettings?.gstPrefix || nextNumRes.prefix || 'JRE 2627',
+          nextNumberInput: String(nextNumRes.sequenceNumber || 3),
+          padLength: nextNumRes.padLength || b.invoiceSettings?.gstNumberPadding || 4,
+          currentNextNumberPreview: nextNumRes.nextNumber || '',
+          isInitialized: nextNumRes.isInitialized,
+        });
+      } catch {
+        setGstSeriesForm((prev) => ({
+          ...prev,
+          gstPrefix: b.invoiceSettings?.gstPrefix || prev.gstPrefix,
+          padLength: b.invoiceSettings?.gstNumberPadding || 4,
+        }));
+      }
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed loading settings');
     } finally {
@@ -165,6 +200,45 @@ export default function SettingsPage() {
       setSuccessMsg('Payment Settings updated successfully!');
     } catch (err: any) {
       setErrorMsg(err.message || 'Payment settings update failed');
+    } finally {
+      setSubmitLoading(null);
+    }
+  }
+
+  async function handleChangeGstSeries(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeBusinessId) return;
+    const parsedStart = parseInt(gstSeriesForm.nextNumberInput, 10);
+    if (!Number.isInteger(parsedStart) || parsedStart < 1) {
+      setErrorMsg('Next starting GST invoice number must be at least 1.');
+      return;
+    }
+
+    setSubmitLoading('gst_series');
+    setSuccessMsg(null);
+    setErrorMsg(null);
+
+    try {
+      const updated = await apiClient.updateGstSeries(
+        {
+          gstPrefix: gstSeriesForm.gstPrefix.trim().replace(/\s+/g, ' ').toUpperCase(),
+          nextNumber: parsedStart,
+          padLength: gstSeriesForm.padLength,
+        },
+        { businessId: activeBusinessId }
+      );
+      setInvoiceDefaults((prev) => ({ ...prev, gstPrefix: updated.prefix }));
+      setGstSeriesForm({
+        gstPrefix: updated.prefix,
+        nextNumberInput: String(updated.nextNumber),
+        padLength: updated.padLength,
+        currentNextNumberPreview: updated.nextInvoiceNumber,
+        isInitialized: true,
+      });
+      setSuccessMsg(`GST invoice series updated! Next finalized GST bill: ${updated.nextInvoiceNumber}`);
+      refreshSession();
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Failed to update GST invoice series');
     } finally {
       setSubmitLoading(null);
     }
@@ -268,6 +342,19 @@ export default function SettingsPage() {
                   type="text"
                   value={profile.displayName}
                   onChange={(e) => setProfile({ ...profile, displayName: e.target.value })}
+                  className="w-full px-3 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-text-primary focus:outline-none focus:border-border-focus"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label className="block text-xs font-semibold text-text-secondary uppercase tracking-wider mb-1">
+                  Business Tagline (GST Header)
+                </label>
+                <input
+                  type="text"
+                  maxLength={160}
+                  placeholder="e.g. YOUR SATISFACTION, OUR SUCCESS."
+                  value={profile.tagline}
+                  onChange={(e) => setProfile({ ...profile, tagline: e.target.value })}
                   className="w-full px-3 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-text-primary focus:outline-none focus:border-border-focus"
                 />
               </div>
@@ -389,6 +476,34 @@ export default function SettingsPage() {
                     }
                     className="w-full px-3 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-text-primary focus:outline-none focus:border-border-focus"
                   />
+                </div>
+                <div>
+                  <label className="block text-xs text-text-secondary mb-1">
+                    GST State Code (Supplier Place of Origin)
+                  </label>
+                  <select
+                    value={profile.address.stateCode}
+                    onChange={(e) => {
+                      const code = e.target.value;
+                      const found = INDIAN_GST_STATES.find((s) => s.code === code);
+                      setProfile({
+                        ...profile,
+                        address: {
+                          ...profile.address,
+                          stateCode: code,
+                          state: found ? found.name : profile.address.state,
+                        },
+                      });
+                    }}
+                    className="w-full px-3 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-text-primary focus:outline-none focus:border-border-focus cursor-pointer"
+                  >
+                    <option value="">-- Select State Code --</option>
+                    {INDIAN_GST_STATES.map((s) => (
+                      <option key={s.code} value={s.code}>
+                        {s.name} ({s.code})
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
             </div>
@@ -555,6 +670,28 @@ export default function SettingsPage() {
 
             <div>
               <label className="block text-xs font-semibold text-text-secondary uppercase tracking-wider mb-1">
+                GST Invoice Prefix
+              </label>
+              <input
+                type="text"
+                maxLength={9}
+                placeholder="e.g. JRE 2627"
+                value={invoiceDefaults.gstPrefix}
+                onChange={(e) =>
+                  setInvoiceDefaults({
+                    ...invoiceDefaults,
+                    gstPrefix: e.target.value.toUpperCase(),
+                  })
+                }
+                className="w-full px-3 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm font-mono text-text-primary focus:outline-none focus:border-border-focus"
+              />
+              <span className="text-[10px] text-text-secondary mt-1 block">
+                Locked in general defaults once numbering starts; use the Manual GST Series panel below to change prefix or starting number anytime.
+              </span>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-text-secondary uppercase tracking-wider mb-1">
                 Terms of Payment / Conditions
               </label>
               <textarea
@@ -621,9 +758,118 @@ export default function SettingsPage() {
             </button>
           </form>
 
+          <form onSubmit={handleChangeGstSeries} className="bg-surface-app border border-border-app rounded-xl p-6 shadow-sm space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-light pb-3">
+              <div>
+                <h2 className="text-base font-bold text-text-primary">
+                  3. GST Invoice Series &amp; Starting Number (Manual)
+                </h2>
+                <p className="text-xs text-text-secondary mt-0.5">
+                  Manual series control for GST invoices only (normal invoices remain untouched). Never resets automatically on financial year changes.
+                </p>
+              </div>
+              {gstSeriesForm.currentNextNumberPreview && (
+                <span className="px-2.5 py-1 rounded-lg bg-primary-soft border border-primary-500/20 text-xs font-mono font-bold text-primary-700">
+                  Next: {gstSeriesForm.currentNextNumberPreview}
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label
+                  htmlFor="gst-series-prefix"
+                  className="block text-xs font-semibold text-text-secondary uppercase tracking-wider mb-1"
+                >
+                  GST Series Prefix
+                </label>
+                <input
+                  id="gst-series-prefix"
+                  type="text"
+                  required
+                  maxLength={9}
+                  placeholder="e.g. JRE 2627"
+                  value={gstSeriesForm.gstPrefix}
+                  onChange={(e) =>
+                    setGstSeriesForm({
+                      ...gstSeriesForm,
+                      gstPrefix: e.target.value.toUpperCase(),
+                    })
+                  }
+                  className="w-full px-3 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm font-mono text-text-primary focus:outline-none focus:border-border-focus"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="gst-series-start"
+                  className="block text-xs font-semibold text-text-secondary uppercase tracking-wider mb-1"
+                >
+                  Next Starting No.
+                </label>
+                <input
+                  id="gst-series-start"
+                  type="number"
+                  required
+                  min={1}
+                  max={999999}
+                  value={gstSeriesForm.nextNumberInput}
+                  onChange={(e) =>
+                    setGstSeriesForm({
+                      ...gstSeriesForm,
+                      nextNumberInput: e.target.value,
+                    })
+                  }
+                  className="w-full px-3 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm font-mono text-text-primary focus:outline-none focus:border-border-focus"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="gst-series-padding"
+                  className="block text-xs font-semibold text-text-secondary uppercase tracking-wider mb-1"
+                >
+                  Number Digits
+                </label>
+                <select
+                  id="gst-series-padding"
+                  value={gstSeriesForm.padLength}
+                  onChange={(e) =>
+                    setGstSeriesForm({
+                      ...gstSeriesForm,
+                      padLength: Number(e.target.value) || 4,
+                    })
+                  }
+                  className="w-full px-3 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-text-primary focus:outline-none cursor-pointer"
+                >
+                  <option value={4}>4 digits (0003)</option>
+                  <option value={5}>5 digits (00003)</option>
+                  <option value={6}>6 digits (000003)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="p-2.5 bg-surface-2-app rounded-lg border border-border-light flex items-center justify-between text-xs">
+              <span className="text-text-secondary">Preview Format:</span>
+              <span className="font-mono font-bold text-text-primary">
+                {(gstSeriesForm.gstPrefix.trim().replace(/\s+/g, ' ') || 'JRE 2627')}-
+                {String(Math.max(1, parseInt(gstSeriesForm.nextNumberInput, 10) || 1)).padStart(gstSeriesForm.padLength || 4, '0')}
+              </span>
+            </div>
+
+            <button
+              id="gst-update-series-btn"
+              type="submit"
+              disabled={submitLoading === 'gst_series'}
+              className="w-full py-2 bg-primary-700 hover:bg-primary-800 text-white rounded-lg text-sm font-semibold shadow-sm transition disabled:opacity-50 cursor-pointer"
+            >
+              {submitLoading === 'gst_series' ? 'Updating GST Series...' : 'Change GST Series'}
+            </button>
+          </form>
+
           <form onSubmit={handleUpdatePaymentDefaults} className="bg-surface-app border border-border-app rounded-xl p-6 shadow-sm space-y-6">
             <h2 className="text-base font-bold text-text-primary border-b border-border-light pb-3">
-              3. Payment Settings
+              4. Payment Settings
             </h2>
 
             <div>
