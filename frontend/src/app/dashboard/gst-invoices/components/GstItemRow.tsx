@@ -10,18 +10,8 @@ import {
   parseRupeesToPaiseStrict,
 } from '../../../../lib/utils/gstFormat';
 
-export interface GstEditableItemRow {
-  rowId: string;
-  productId: string | null;
-  type: 'PRODUCT' | 'SERVICE';
-  description: string;
-  hsnSac: string;
-  uom: string;
-  quantityInput: string;
-  enteredPriceInput: string;
-  gstPercentInput: string;
-  priceIncludesGst: boolean;
-}
+import type { GstEditableItemRow } from '../../../../lib/utils/gstQuickAdd';
+export type { GstEditableItemRow };
 
 interface GstItemRowProps {
   index: number;

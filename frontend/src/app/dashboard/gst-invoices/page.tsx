@@ -11,6 +11,11 @@ import GstInvoiceFilters, { type GstFilterValues } from './components/GstInvoice
 import GstInvoiceTable from './components/GstInvoiceTable';
 import GstInvoiceSkeleton from './components/GstInvoiceSkeleton';
 import GstInvoiceEmptyState from './components/GstInvoiceEmptyState';
+import GstShareModal from './components/GstShareModal';
+import {
+  downloadBlobAsFile,
+  printPdfBlob,
+} from '../../../lib/utils/gstDocumentActions';
 
 const DEFAULT_FILTERS: GstFilterValues = {
   search: '',
@@ -132,9 +137,14 @@ export default function GstInvoicesPage() {
 
   const [deleteTarget, setDeleteTarget] = useState<GstInvoice | null>(null);
   const [cancelTarget, setCancelTarget] = useState<GstInvoice | null>(null);
+  const [shareTarget, setShareTarget] = useState<GstInvoice | null>(null);
   const [cancelReason, setCancelReason] = useState('');
   const [modalSubmitting, setModalSubmitting] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [docActionMessage, setDocActionMessage] = useState<{
+    type: 'info' | 'error';
+    text: string;
+  } | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
@@ -321,6 +331,52 @@ export default function GstInvoicesPage() {
     setPage(1);
   }
 
+  async function handleDownloadPdf(inv: GstInvoice) {
+    if (!activeBusinessId) return;
+    const id = inv._id || inv.id || '';
+    const label = inv.invoiceNumber || 'GST Invoice';
+    setDocActionMessage({ type: 'info', text: `Preparing PDF for ${label}...` });
+    try {
+      const { blob, filename } = await apiClient.downloadGstPdfBlob(id, {
+        businessId: activeBusinessId,
+        disposition: 'attachment',
+      });
+      downloadBlobAsFile(blob, filename);
+      setDocActionMessage(null);
+    } catch (err: unknown) {
+      setDocActionMessage({
+        type: 'error',
+        text:
+          err instanceof Error && err.message
+            ? err.message
+            : `Failed to download PDF for ${label}.`,
+      });
+    }
+  }
+
+  async function handlePrintInvoice(inv: GstInvoice) {
+    if (!activeBusinessId) return;
+    const id = inv._id || inv.id || '';
+    const label = inv.invoiceNumber || 'GST Invoice';
+    setDocActionMessage({ type: 'info', text: `Preparing printable A4 PDF for ${label}...` });
+    try {
+      const { blob } = await apiClient.downloadGstPdfBlob(id, {
+        businessId: activeBusinessId,
+        disposition: 'inline',
+      });
+      await printPdfBlob(blob);
+      setDocActionMessage(null);
+    } catch (err: unknown) {
+      setDocActionMessage({
+        type: 'error',
+        text:
+          err instanceof Error && err.message
+            ? err.message
+            : `Failed to prepare print preview for ${label}.`,
+      });
+    }
+  }
+
   return (
     <div className="space-y-6">
       {/* Breadcrumb & Header */}
@@ -433,6 +489,27 @@ export default function GstInvoicesPage() {
         </div>
       )}
 
+      {/* Document Action Toast / Error Banner */}
+      {docActionMessage && (
+        <div
+          role={docActionMessage.type === 'error' ? 'alert' : 'status'}
+          className={`p-3.5 rounded-xl flex items-center justify-between gap-2 text-xs font-semibold border ${
+            docActionMessage.type === 'error'
+              ? 'bg-danger-soft border-danger-app/25 text-danger-app'
+              : 'bg-primary-soft border-primary-500/25 text-primary-800'
+          }`}
+        >
+          <span>{docActionMessage.text}</span>
+          <button
+            type="button"
+            onClick={() => setDocActionMessage(null)}
+            className="p-1 hover:opacity-75 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Main Table / Cards Container */}
       <div className="bg-surface-app border border-border-app rounded-xl shadow-sm overflow-visible">
         {isInitialOrWorkspaceLoading ? (
@@ -454,6 +531,9 @@ export default function GstInvoicesPage() {
               setCancelReason('');
               setCancelTarget(inv);
             }}
+            onDownloadPdf={handleDownloadPdf}
+            onShareInvoice={(inv) => setShareTarget(inv)}
+            onPrintInvoice={handlePrintInvoice}
           />
         )}
 
@@ -687,6 +767,16 @@ export default function GstInvoicesPage() {
             </div>
           </form>
         </div>
+      )}
+      {/* Share Invoice Modal */}
+      {shareTarget && activeBusinessId && (
+        <GstShareModal
+          invoice={shareTarget}
+          businessId={activeBusinessId}
+          open={Boolean(shareTarget)}
+          onClose={() => setShareTarget(null)}
+          onShareUpdated={() => setReloadTick((t) => t + 1)}
+        />
       )}
     </div>
   );

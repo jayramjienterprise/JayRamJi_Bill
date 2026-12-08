@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apiClient, ApiError, createOperationIdempotencyKey } from './client';
+import {
+  apiClient,
+  ApiError,
+  createOperationIdempotencyKey,
+  extractFilenameFromDisposition,
+} from './client';
 import {
   bpsToGstPercentInput,
   formatFinancialYearLabel,
@@ -16,6 +21,8 @@ import {
   toIstDateInputValue,
 } from '../utils/gstFormat';
 import { getStateNameByCode, inferStateCode } from '../utils/indianStates';
+import { applyCatalogueQuickAdd, createNewGstItemRow } from '../utils/gstQuickAdd';
+import type { Product } from './types';
 
 test('gstFormat utilities format minor units, IST dates, and Indian financial years accurately', () => {
   assert.equal(formatInrFromMinor(1180000), '₹11,800.00');
@@ -54,7 +61,7 @@ test('ApiClient GST methods route strictly to /gst-invoices with expected query 
               {
                 _id: 'inv1',
                 invoiceType: 'GST',
-                invoiceNumber: 'JRE-GST-000003',
+                invoiceNumber: 'JRE-GST-0003',
                 status: 'FINALIZED',
               },
             ],
@@ -69,14 +76,14 @@ test('ApiClient GST methods route strictly to /gst-invoices with expected query 
       return new Response(
         JSON.stringify({
           success: true,
-          data: { invoice: { _id: 'inv1', invoiceNumber: 'JRE-GST-000003' }, preview: {} },
+          data: { invoice: { _id: 'inv1', invoiceNumber: 'JRE-GST-0003' }, preview: {} },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
 
     return new Response(
-      JSON.stringify({ success: true, data: { invoice: { _id: 'inv1' }, nextNumber: 'JRE-GST-000003' } }),
+      JSON.stringify({ success: true, data: { invoice: { _id: 'inv1' }, nextNumber: 'JRE-GST-0003' } }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     );
   }) as typeof fetch;
@@ -98,7 +105,7 @@ test('ApiClient GST methods route strictly to /gst-invoices with expected query 
     );
 
     assert.equal(listRes.pagination.totalPages, 2);
-    assert.equal(listRes.invoices[0].invoiceNumber, 'JRE-GST-000003');
+    assert.equal(listRes.invoices[0].invoiceNumber, 'JRE-GST-0003');
     const firstCall = captured[0];
     assert.ok(firstCall.url.includes('/gst-invoices?'));
     assert.ok(!firstCall.url.includes('/api/invoices?'));
@@ -280,6 +287,192 @@ test('Phase 5 ApiClient mutation, calculation, payment, and cancellation request
     assert.ok(captured[6].url.endsWith('/business/gst-series'));
     assert.equal(captured[6].init.method, 'PATCH');
     assert.equal(seriesRes.nextInvoiceNumber, 'JRE 2627-0003');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Phase 6 ApiClient GST PDF download, retry, share, revoke, and disposition filename parsing', async () => {
+  assert.equal(
+    extractFilenameFromDisposition('attachment; filename="JRE 2627-0003.pdf"', 'fallback.pdf'),
+    'JRE 2627-0003.pdf'
+  );
+  assert.equal(
+    extractFilenameFromDisposition("inline; filename*=UTF-8''JRE%202627-0004.pdf", 'fallback.pdf'),
+    'JRE 2627-0004.pdf'
+  );
+  assert.equal(extractFilenameFromDisposition(null, 'fallback.pdf'), 'fallback.pdf');
+
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    calls.push({ url, init: init || {} });
+
+    if (url.includes('/gst-invoices/inv-p6/download')) {
+      return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': 'attachment; filename="JRE 2627-0003.pdf"',
+        },
+      });
+    }
+
+    if (url.includes('/public/invoices/tok-123/pdf')) {
+      return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': 'inline; filename="JRE 2627-0003.pdf"',
+        },
+      });
+    }
+
+    if (url.endsWith('/documents/pdf/retry')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: { document: {}, pdf: { status: 'READY' }, snapshot: {}, revisionNumber: 1, checksum: 'abc' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.endsWith('/share')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: { shareUrl: 'http://localhost:3000/share/tok-123', expiresAt: null },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response(
+      JSON.stringify({ success: true, data: { message: 'Public share link disabled' } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const dl = await apiClient.downloadGstPdfBlob('inv-p6', { businessId: 'biz-p6' });
+    assert.equal(dl.filename, 'JRE 2627-0003.pdf');
+    assert.equal(dl.contentType, 'application/pdf');
+    assert.ok(dl.blob.size > 0);
+    assert.equal((calls[0].init.headers as Record<string, string>)['x-business-id'], 'biz-p6');
+
+    const pubDl = await apiClient.downloadPublicInvoicePdfBlob('tok-123', 'attachment');
+    assert.ok(calls[1].url.endsWith('/public/invoices/tok-123/pdf?disposition=attachment'));
+    assert.equal(pubDl.filename, 'JRE 2627-0003.pdf');
+
+    const retry = await apiClient.retryGstPdf('inv-p6', { businessId: 'biz-p6' });
+    assert.equal(retry.checksum, 'abc');
+    assert.ok(calls[2].url.endsWith('/gst-invoices/inv-p6/documents/pdf/retry'));
+
+    const share = await apiClient.createGstShareLink('inv-p6', null, { businessId: 'biz-p6' });
+    assert.equal(share.shareUrl, 'http://localhost:3000/share/tok-123');
+    assert.ok((calls[3].init.headers as Record<string, string>)['Idempotency-Key']);
+
+    const revoked = await apiClient.disableGstShareLink('inv-p6', { businessId: 'biz-p6' });
+    assert.equal(revoked.message, 'Public share link disabled');
+    assert.ok(calls[4].url.endsWith('/gst-invoices/inv-p6/share/disable'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Phase 6.X Quick Add merges identical catalogue items into Qty and splits when any matching key differs', async () => {
+  const prodA: Product = {
+    id: 'prod-a',
+    businessId: 'biz-1',
+    type: 'PRODUCT',
+    name: 'Inverter Fan Motor',
+    description: null,
+    uom: 'Nos',
+    currency: 'INR',
+    defaultPriceMinor: 390000,
+    defaultTaxRateBps: 1800,
+    active: true,
+    deletedAt: null,
+    createdAt: '',
+    updatedAt: '',
+  };
+  const prodB: Product = {
+    id: 'prod-b',
+    businessId: 'biz-1',
+    type: 'SERVICE',
+    name: 'PCB Repair',
+    description: null,
+    uom: 'JOB',
+    currency: 'INR',
+    defaultPriceMinor: 290000,
+    defaultTaxRateBps: 1800,
+    active: true,
+    deletedAt: null,
+    createdAt: '',
+    updatedAt: '',
+  };
+
+  // Replaces single untouched blank row on first Quick Add, then merges 2nd and 3rd click -> Qty 3
+  let rows = [createNewGstItemRow()];
+  rows = applyCatalogueQuickAdd(rows, prodA);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].quantityInput, '1');
+  assert.equal(rows[0].enteredPriceInput, '3900');
+
+  rows = applyCatalogueQuickAdd(rows, prodA);
+  rows = applyCatalogueQuickAdd(rows, prodA);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].quantityInput, '3');
+
+  // Changing HSN/SAC prevents merge -> creates a separate row
+  rows[0] = { ...rows[0], hsnSac: '841459' };
+  rows = applyCatalogueQuickAdd(rows, prodA);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].quantityInput, '1');
+
+  // Changing GST %, unit, price, or item type prevents merge -> separate row
+  rows[1] = { ...rows[1], gstPercentInput: '12' };
+  rows = applyCatalogueQuickAdd(rows, prodA);
+  assert.equal(rows.length, 3);
+
+  rows[2] = { ...rows[2], uom: 'BOX' };
+  rows = applyCatalogueQuickAdd(rows, prodA);
+  assert.equal(rows.length, 4);
+
+  rows[3] = { ...rows[3], enteredPriceInput: '4100' };
+  rows = applyCatalogueQuickAdd(rows, prodA);
+  assert.equal(rows.length, 5);
+
+  rows[4] = { ...rows[4], type: 'SERVICE' };
+  rows = applyCatalogueQuickAdd(rows, prodA);
+  assert.equal(rows.length, 6);
+
+  // Distinct service catalogue item appends and merges independently
+  rows = applyCatalogueQuickAdd(rows, prodB);
+  rows = applyCatalogueQuickAdd(rows, prodB);
+  assert.equal(rows.length, 7);
+  assert.equal(rows[6].description, 'PCB Repair');
+  assert.equal(rows[6].quantityInput, '2');
+
+  // Verify number availability endpoint request
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = '';
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    capturedUrl = typeof input === 'string' ? input : input.toString();
+    return new Response(
+      JSON.stringify({ success: true, data: { invoiceNumber: 'JRE-2627-0015', available: true } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+  try {
+    const chk = await apiClient.checkGstInvoiceNumberAvailability('JRE-2627-0015', 'draft-9', {
+      businessId: 'biz-1',
+    });
+    assert.equal(chk.available, true);
+    assert.ok(capturedUrl.endsWith('/gst-invoices/number/check?invoiceNumber=JRE-2627-0015&excludeInvoiceId=draft-9'));
   } finally {
     globalThis.fetch = originalFetch;
   }

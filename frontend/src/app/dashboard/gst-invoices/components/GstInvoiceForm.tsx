@@ -7,7 +7,9 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
+  Check,
   CheckCircle2,
+  Edit3,
   Eye,
   EyeOff,
   FileText,
@@ -31,11 +33,14 @@ import type {
   Product,
 } from '../../../../lib/api/types';
 import type {
+  GstBankAccountSnapshot,
   GstBusinessSnapshot,
   GstCustomerSnapshot,
   GstDraftPaymentInput,
   GstInvoice,
+  GstInvoiceItem,
   GstInvoiceItemInput,
+  GstWorkspaceContextResponse,
 } from '../../../../lib/api/gst-invoice.types';
 
 interface DraftPaymentSnapshot extends GstDraftPaymentInput {
@@ -61,7 +66,13 @@ import GstCustomerSection from './GstCustomerSection';
 import GstInvoiceHeaderFields from './GstInvoiceHeaderFields';
 import GstInvoicePreview, { type GstStructuredPreviewData } from './GstInvoicePreview';
 import { validateEditableGstRow, type GstEditableItemRow } from './GstItemRow';
-import GstItemsEditor, { createNewGstItemRow } from './GstItemsEditor';
+import GstItemsEditor, { applyCatalogueQuickAdd, createNewGstItemRow } from './GstItemsEditor';
+
+export const DEFAULT_GST_PAYMENT_TERMS = 'WITHIN 15 DAYS CLEAR PAYMENT';
+export const DEFAULT_GST_TERMS_AND_CONDITIONS = [
+  'GOODS ONCE SOLD WILL NOT BE TAKEN BACK.',
+  'INTEREST @ 18% P.A. WILL BE CHARGED IF THE BILL IS NOT PAID WITHIN THE DUE DATE.',
+] as const;
 
 interface BusinessData {
   _id?: string;
@@ -88,6 +99,13 @@ interface BusinessData {
   taxProfile?: {
     gstin?: string | null;
     pan?: string | null;
+  };
+  bankDetails?: {
+    bankName?: string | null;
+    accountHolderName?: string | null;
+    accountNumber?: string | null;
+    ifsc?: string | null;
+    branch?: string | null;
   };
   invoiceSettings?: {
     invoiceTitle?: string;
@@ -217,6 +235,7 @@ export default function GstInvoiceForm({
     stamp: Asset | null;
     signature: Asset | null;
   }>({ logo: null, stamp: null, signature: null });
+  const [workspaceContext, setWorkspaceContext] = useState<GstWorkspaceContextResponse | null>(null);
   const [conditionPresets, setConditionPresets] = useState<ConditionPreset[]>([]);
   const [nextNumberPreview, setNextNumberPreview] = useState<string | null>(null);
   const [nextNumberError, setNextNumberError] = useState<string | null>(null);
@@ -230,9 +249,23 @@ export default function GstInvoiceForm({
   const [dueDate, setDueDate] = useState<string>(() =>
     initialInvoice?.dueDate ? toIstDateInputValue(initialInvoice.dueDate) : ''
   );
-  const [paymentTerms, setPaymentTerms] = useState<string>(
-    initialInvoice?.paymentTerms || ''
+  const [paymentTerms, setPaymentTerms] = useState<string>(() =>
+    initialInvoice ? initialInvoice.paymentTerms || '' : DEFAULT_GST_PAYMENT_TERMS
   );
+  const [customInvoiceNumber, setCustomInvoiceNumber] = useState<string>(
+    () =>
+      initialInvoice?.invoiceNumber ||
+      initialInvoice?.gstMetadata?.preferredInvoiceNumber ||
+      ''
+  );
+  const hasEditedInvoiceNumberRef = useRef<boolean>(
+    Boolean(
+      initialInvoice?.invoiceNumber ||
+        initialInvoice?.gstMetadata?.preferredInvoiceNumber
+    )
+  );
+  const [checkingNumber, setCheckingNumber] = useState(false);
+  const [numberAvailability, setNumberAvailability] = useState<boolean | null>(null);
   const [placeOfSupplyStateCode, setPlaceOfSupplyStateCode] = useState<string>(
     initialInvoice?.placeOfSupply?.stateCode || ''
   );
@@ -244,6 +277,7 @@ export default function GstInvoiceForm({
   const [customerSnapshot, setCustomerSnapshot] = useState<GstCustomerSnapshot>(
     initialInvoice?.customerSnapshot || {}
   );
+  const [createCustomerModalOpen, setCreateCustomerModalOpen] = useState(false);
 
   // Line items
   const [itemRows, setItemRows] = useState<GstEditableItemRow[]>(() =>
@@ -256,10 +290,16 @@ export default function GstInvoiceForm({
   );
 
   // Terms & Notes
-  const [termsAndConditions, setTermsAndConditions] = useState<string[]>(
-    Array.isArray(initialInvoice?.termsAndConditions) ? initialInvoice.termsAndConditions : []
+  const [termsAndConditions, setTermsAndConditions] = useState<string[]>(() =>
+    initialInvoice
+      ? Array.isArray(initialInvoice.termsAndConditions)
+        ? initialInvoice.termsAndConditions
+        : []
+      : [...DEFAULT_GST_TERMS_AND_CONDITIONS]
   );
   const [newTermText, setNewTermText] = useState('');
+  const [editingTermIdx, setEditingTermIdx] = useState<number | null>(null);
+  const [editingTermText, setEditingTermText] = useState('');
   const [notes, setNotes] = useState<string>(initialInvoice?.notes || '');
 
   // Draft initial payment intentions (applicable to DRAFT invoices only)
@@ -315,11 +355,6 @@ export default function GstInvoiceForm({
   const updateKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const finalizeKeyRef = useRef<{ sig: string; key: string } | null>(null);
 
-  const bankAccounts = useMemo(
-    () => paymentAccounts.filter((a) => a.type === 'BANK'),
-    [paymentAccounts]
-  );
-
   const matchingDraftPaymentAccounts = useMemo(
     () =>
       paymentAccounts.filter((a) => {
@@ -355,6 +390,11 @@ export default function GstInvoiceForm({
       setCustomerSnapshot({});
       setSelectedBankAccountId('');
       setPlaceOfSupplyStateCode('');
+      setPaymentTerms(DEFAULT_GST_PAYMENT_TERMS);
+      setTermsAndConditions([...DEFAULT_GST_TERMS_AND_CONDITIONS]);
+      hasEditedInvoiceNumberRef.current = false;
+      setCustomInvoiceNumber('');
+      setNumberAvailability(null);
       setItemRows([createNewGstItemRow()]);
       setIsDirty(false);
       setFormError(null);
@@ -385,25 +425,36 @@ export default function GstInvoiceForm({
     async function loadMasterDependencies() {
       setLoadingMaster(true);
       try {
-        const [bizRes, custRes, prodRes, accsRes, assetsRes, condRes, nextNumRes] =
+        const [bizRes, custRes, prodRes, accsRes, assetsRes, condRes, wsCtxRes] =
           await Promise.allSettled([
             apiClient.get<{ business: BusinessData }>('/business', {
               signal: controller.signal,
               headers: { 'x-business-id': activeBusinessId! },
             }),
-            apiClient.listCustomers({ active: true, limit: 100 }),
-            apiClient.listProducts({ active: true, limit: 100 }),
-            apiClient.listPaymentAccounts({ active: true }),
-            apiClient.listAssets(),
-            apiClient.get<{ conditions?: ConditionPreset[] }>('/conditions', {
+            apiClient.listCustomers(
+              { active: true, limit: 100 },
+              { businessId: activeBusinessId!, signal: controller.signal }
+            ),
+            apiClient.listProducts(
+              { active: true, limit: 100 },
+              { businessId: activeBusinessId!, signal: controller.signal }
+            ),
+            apiClient.listPaymentAccounts(
+              { active: true },
+              { businessId: activeBusinessId!, signal: controller.signal }
+            ),
+            apiClient.listAssets(undefined, {
+              businessId: activeBusinessId!,
               signal: controller.signal,
             }),
-            invoiceStatus === 'DRAFT'
-              ? apiClient.getNextGstInvoiceNumber({
-                  businessId: activeBusinessId!,
-                  signal: controller.signal,
-                })
-              : Promise.resolve(null),
+            apiClient.get<{ conditions?: ConditionPreset[] }>('/conditions', {
+              signal: controller.signal,
+              headers: { 'x-business-id': activeBusinessId! },
+            }),
+            apiClient.getGstWorkspaceContext({
+              businessId: activeBusinessId!,
+              signal: controller.signal,
+            }),
           ]);
 
         if (cancelled || controller.signal.aborted) return;
@@ -412,9 +463,6 @@ export default function GstInvoiceForm({
           const b = bizRes.value.business;
           setBusiness(b);
           if (mode === 'create' && !initialInvoice) {
-            if (!paymentTerms && b.invoiceSettings?.defaultPaymentTerms) {
-              setPaymentTerms(b.invoiceSettings.defaultPaymentTerms);
-            }
             const supplierCode = inferStateCode({
               stateCode: b.address?.stateCode,
               gstin: b.taxProfile?.gstin,
@@ -433,15 +481,7 @@ export default function GstInvoiceForm({
           setProducts(prodRes.value.products || []);
         }
         if (accsRes.status === 'fulfilled') {
-          const accs = accsRes.value || [];
-          setPaymentAccounts(accs);
-          if (mode === 'create' && !selectedBankAccountId) {
-            const bankOnly = accs.filter((a) => a.type === 'BANK');
-            const defaultBank = bankOnly.find((a) => a.isDefault);
-            if (defaultBank) {
-              setSelectedBankAccountId(defaultBank.id || (defaultBank as { _id?: string })._id || '');
-            }
-          }
+          setPaymentAccounts(accsRes.value || []);
         }
         if (assetsRes.status === 'fulfilled') {
           const list = assetsRes.value || [];
@@ -458,11 +498,21 @@ export default function GstInvoiceForm({
             : rawCond?.conditions || [];
           setConditionPresets(list);
         }
-        if (nextNumRes.status === 'fulfilled' && nextNumRes.value) {
-          setNextNumberPreview(nextNumRes.value.nextNumber);
-          setNextNumberError(null);
-        } else if (nextNumRes.status === 'rejected') {
-          const err = nextNumRes.reason;
+        if (wsCtxRes.status === 'fulfilled' && wsCtxRes.value) {
+          const ctx = wsCtxRes.value;
+          setWorkspaceContext(ctx);
+          setNextNumberPreview(ctx.nextNumber || null);
+          setNextNumberError(ctx.error || null);
+          if (
+            invoiceStatus === 'DRAFT' &&
+            !hasEditedInvoiceNumberRef.current &&
+            ctx.nextNumber
+          ) {
+            setCustomInvoiceNumber(ctx.nextNumber);
+          }
+        } else if (wsCtxRes.status === 'rejected') {
+          const err = wsCtxRes.reason;
+          setWorkspaceContext(null);
           setNextNumberPreview(null);
           setNextNumberError(err?.message || 'GST numbering preview unavailable');
         }
@@ -481,6 +531,33 @@ export default function GstInvoiceForm({
     // Intentionally depend on workspace & invoiceStatus transitions only
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeBusinessId, invoiceStatus, mode]);
+
+  // Refresh active branding assets, bank details, and next number when window regains focus
+  useEffect(() => {
+    if (!activeBusinessId) return;
+    function refreshWorkspaceOnFocus() {
+      apiClient
+        .getGstWorkspaceContext({ businessId: activeBusinessId! })
+        .then((ctx) => {
+          setWorkspaceContext(ctx);
+          setNextNumberPreview(ctx.nextNumber || null);
+          setNextNumberError(ctx.error || null);
+        })
+        .catch(() => {});
+      apiClient
+        .listAssets(undefined, { businessId: activeBusinessId! })
+        .then((list) => {
+          setAssets({
+            logo: list.find((a) => a.type === 'LOGO' && a.active) || null,
+            stamp: list.find((a) => a.type === 'STAMP' && a.active) || null,
+            signature: list.find((a) => a.type === 'SIGNATURE' && a.active) || null,
+          });
+        })
+        .catch(() => {});
+    }
+    window.addEventListener('focus', refreshWorkspaceOnFocus);
+    return () => window.removeEventListener('focus', refreshWorkspaceOnFocus);
+  }, [activeBusinessId]);
 
   // Convert valid UI rows into backend GstInvoiceItemInput[]
   const validCalculationItems = useMemo<GstInvoiceItemInput[]>(
@@ -530,6 +607,56 @@ export default function GstInvoiceForm({
     }
     markDirty();
   }
+
+  // Debounced live availability check for editable draft invoice number
+  const hasNumberCandidate =
+    invoiceStatus === 'DRAFT' && Boolean(activeBusinessId) && Boolean(customInvoiceNumber.trim());
+
+  useEffect(() => {
+    const candidate = customInvoiceNumber.trim();
+    if (invoiceStatus !== 'DRAFT' || !activeBusinessId || !candidate) {
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setCheckingNumber(true);
+      try {
+        const res = await apiClient.checkGstInvoiceNumberAvailability(
+          candidate,
+          persistedId || undefined,
+          { businessId: activeBusinessId, signal: controller.signal }
+        );
+        if (!controller.signal.aborted) {
+          setNumberAvailability(res.available);
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setNumberAvailability(null);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setCheckingNumber(false);
+        }
+      }
+    }, 350);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [activeBusinessId, customInvoiceNumber, invoiceStatus, persistedId]);
+
+  const effectiveCheckingNumber = hasNumberCandidate ? checkingNumber : false;
+  const effectiveNumberAvailability = hasNumberCandidate ? numberAvailability : null;
+
+  const handleQuickAddProduct = useCallback(
+    (product: Product) => {
+      setItemRows((prev) => applyCatalogueQuickAdd(prev, product));
+      setIsDirty(true);
+    },
+    []
+  );
 
   function handleAddRow(row: GstEditableItemRow) {
     setItemRows((prev) => [...prev, row]);
@@ -588,17 +715,45 @@ export default function GstInvoiceForm({
       }
     }
 
+    const hasSignatoryAsset = Boolean(
+      workspaceContext?.assets?.authorizedSignatureReady ??
+        (assets.signature?.secureUrl || assets.stamp?.secureUrl)
+    );
+
+    const hasCompleteBusinessBank = Boolean(
+      workspaceContext
+        ? workspaceContext.bankDetailsComplete
+        : business?.bankDetails?.bankName &&
+            business?.bankDetails?.accountHolderName &&
+            business?.bankDetails?.accountNumber &&
+            business?.bankDetails?.ifsc
+    );
+
     if (requireFinalizeChecks) {
       if (!selectedCustomerId) {
         return { ok: false, error: 'Please select a customer before finalizing this GST invoice.' };
       }
-      if (!selectedBankAccountId) {
-        return { ok: false, error: 'Please select a printed bank account before finalizing.' };
+      if (invoiceStatus === 'DRAFT' && !customInvoiceNumber.trim()) {
+        return { ok: false, error: 'Invoice number is required before finalizing this GST invoice.' };
       }
-      if (!assets.signature?.secureUrl) {
+      if (invoiceStatus === 'DRAFT' && effectiveNumberAvailability === false) {
         return {
           ok: false,
-          error: 'An active signature asset is required in Branding settings before finalization.',
+          error: `GST invoice number ${customInvoiceNumber.trim()} is already in use. Choose another number.`,
+        };
+      }
+      if (!hasCompleteBusinessBank && !selectedBankAccountId) {
+        return {
+          ok: false,
+          error:
+            'Business bank details must be configured under Settings → Business Profile before finalizing.',
+        };
+      }
+      if (!hasSignatoryAsset) {
+        return {
+          ok: false,
+          error:
+            'An active signature or stamp asset is required in Branding settings before finalization.',
         };
       }
       if (!isCalculationSynced || !calcState.result) {
@@ -685,7 +840,12 @@ export default function GstInvoiceForm({
         state: getStateNameByCode(placeOfSupplyStateCode),
         stateCode: placeOfSupplyStateCode,
       },
-      selectedBankAccountId: selectedBankAccountId || null,
+      ...(invoiceStatus === 'FINALIZED' && selectedBankAccountId
+        ? { selectedBankAccountId }
+        : {}),
+      ...(invoiceStatus === 'DRAFT'
+        ? { customInvoiceNumber: customInvoiceNumber.trim() || null }
+        : {}),
       items: check.items,
       paymentTerms: paymentTerms.trim() || null,
       termsAndConditions,
@@ -794,7 +954,10 @@ export default function GstInvoiceForm({
       }
 
       const finalizePayload = {
-        selectedBankAccountId: selectedBankAccountId || null,
+        ...(customInvoiceNumber.trim()
+          ? { customInvoiceNumber: customInvoiceNumber.trim() }
+          : {}),
+        ...(selectedBankAccountId ? { selectedBankAccountId } : {}),
         paymentStatus: preCheck.draftPayment?.paymentStatus || 'UNPAID',
         payment: preCheck.draftPayment?.payment || null,
       };
@@ -833,11 +996,19 @@ export default function GstInvoiceForm({
     }
   }
 
-  // Construct structured preview data
+  const hasEnteredLineContent = useMemo(
+    () =>
+      itemRows.some(
+        (r) =>
+          Boolean(r.description.trim()) ||
+          Boolean(r.enteredPriceInput.trim()) ||
+          Boolean(r.hsnSac.trim())
+      ),
+    [itemRows]
+  );
+
+  // Construct structured preview data keeping entered items rendered during debounce/recalc
   const previewData = useMemo<GstStructuredPreviewData>(() => {
-    const selectedBank = bankAccounts.find(
-      (a) => (a.id || (a as { _id?: string })._id) === selectedBankAccountId
-    );
     const bizSnap: GstBusinessSnapshot =
       invoiceStatus === 'FINALIZED' && initialInvoice?.businessSnapshot
         ? initialInvoice.businessSnapshot
@@ -852,44 +1023,98 @@ export default function GstInvoiceForm({
             invoiceTitle: business?.invoiceSettings?.invoiceTitle || 'TAX INVOICE',
           };
 
-    const previewItems =
-      isCalculationSynced && calcState.result
-        ? calcState.result.items
-        : invoiceStatus === 'FINALIZED' && !isDirty && initialInvoice?.items
-        ? initialInvoice.items
-        : [];
+    let previewItems: GstInvoiceItem[];
+    if (isCalculationSynced && calcState.result) {
+      previewItems = calcState.result.items;
+    } else if (invoiceStatus === 'FINALIZED' && !isDirty && initialInvoice?.items) {
+      previewItems = initialInvoice.items;
+    } else {
+      previewItems = itemRows
+        .filter(
+          (r) =>
+            Boolean(r.description.trim()) ||
+            Boolean(r.enteredPriceInput.trim()) ||
+            Boolean(r.hsnSac.trim())
+        )
+        .map((r, idx) => {
+          const fallbackCalc = calcState.result?.items?.[idx];
+          const { paise } = parseRupeesToPaiseStrict(r.enteredPriceInput);
+          const { bps } = parseGstPercentToBps(r.gstPercentInput);
+          const qty = Number(r.quantityInput);
+          const safeQty = Number.isFinite(qty) && qty > 0 ? qty : 1;
+          const rateMinor =
+            paise !== null
+              ? r.priceIncludesGst && bps !== null && bps > 0
+                ? Math.round((paise * 10000) / (10000 + bps))
+                : paise
+              : fallbackCalc?.unitPriceMinor ?? 0;
+          const estTaxable = Math.round(rateMinor * safeQty);
+          return {
+            productId: r.productId || null,
+            type: r.type,
+            description: r.description.trim() || '—',
+            hsnSac: r.hsnSac.trim() || null,
+            uom: r.uom.trim() || 'Nos',
+            quantity: safeQty,
+            enteredUnitPriceMinor: paise ?? fallbackCalc?.enteredUnitPriceMinor ?? 0,
+            unitPriceMinor: rateMinor,
+            gstRateBps: bps ?? fallbackCalc?.gstRateBps ?? 1800,
+            priceIncludesGst: r.priceIncludesGst,
+            taxableAmountMinor:
+              fallbackCalc && paise === null ? fallbackCalc.taxableAmountMinor : estTaxable,
+            taxes: fallbackCalc?.taxes || [],
+            taxAmountMinor: fallbackCalc?.taxAmountMinor || 0,
+            lineTotalMinor: fallbackCalc?.lineTotalMinor || estTaxable,
+          };
+        });
+    }
 
     const previewTotals =
       isCalculationSynced && calcState.result
         ? calcState.result.totals
         : invoiceStatus === 'FINALIZED' && !isDirty && initialInvoice?.totals
         ? initialInvoice.totals
-        : null;
+        : calcState.result?.totals || null;
 
     const previewWords =
       isCalculationSynced && calcState.result
         ? calcState.result.amountInWords
-        : initialInvoice?.amountInWords || '';
+        : calcState.result?.amountInWords || initialInvoice?.amountInWords || '';
 
     const previewTaxWords =
       isCalculationSynced && calcState.result
         ? calcState.result.gstMetadata?.totalTaxInWords || null
-        : initialInvoice?.gstMetadata?.totalTaxInWords || null;
+        : calcState.result?.gstMetadata?.totalTaxInWords ||
+          initialInvoice?.gstMetadata?.totalTaxInWords ||
+          null;
 
-    const bankDetailsSnap = selectedBank
+    const resolvedBizBankSnap: GstBankAccountSnapshot | null = workspaceContext?.bankDetails
+      ? workspaceContext.bankDetails
+      : business?.bankDetails
       ? {
-          paymentAccountId: selectedBank.id || (selectedBank as { _id?: string })._id || null,
-          bankName: selectedBank.bankName || selectedBank.name,
-          accountHolderName: selectedBank.accountHolderName || null,
-          accountNumber: selectedBank.accountNumber || selectedBank.maskedAccountNumber || null,
-          ifsc: selectedBank.ifsc || null,
-          branch: selectedBank.branch || null,
+          paymentAccountId: null,
+          bankName: business.bankDetails.bankName || null,
+          accountHolderName: business.bankDetails.accountHolderName || null,
+          accountNumber: business.bankDetails.accountNumber || null,
+          ifsc: business.bankDetails.ifsc || null,
+          branch: business.bankDetails.branch || null,
         }
-      : initialInvoice?.bankAccountSnapshot || null;
+      : null;
+
+    const bankDetailsSnap =
+      invoiceStatus === 'FINALIZED'
+        ? initialInvoice?.bankAccountSnapshot || resolvedBizBankSnap
+        : resolvedBizBankSnap || initialInvoice?.bankAccountSnapshot || null;
 
     const assetSnap =
       invoiceStatus === 'FINALIZED' && initialInvoice?.assetSnapshot
         ? initialInvoice.assetSnapshot
+        : workspaceContext?.assets
+        ? {
+            logo: workspaceContext.assets.logo,
+            stamp: workspaceContext.assets.stamp,
+            signature: workspaceContext.assets.signature,
+          }
         : {
             logo: assets.logo ? { secureUrl: assets.logo.secureUrl } : null,
             stamp: assets.stamp ? { secureUrl: assets.stamp.secureUrl } : null,
@@ -898,7 +1123,12 @@ export default function GstInvoiceForm({
 
     return {
       status: invoiceStatus,
-      invoiceNumber: initialInvoice?.invoiceNumber || null,
+      invoiceNumber:
+        initialInvoice?.invoiceNumber ||
+        (customInvoiceNumber.trim() ? customInvoiceNumber.trim().toUpperCase() : null) ||
+        workspaceContext?.nextNumber ||
+        nextNumberPreview ||
+        null,
       invoiceDate,
       dueDate: dueDate || null,
       paymentTerms: paymentTerms || null,
@@ -920,12 +1150,13 @@ export default function GstInvoiceForm({
       totalTaxInWords: previewTaxWords,
       termsAndConditions,
       notes: notes || null,
+      cancellationReason: initialInvoice?.cancellationReason || null,
     };
   }, [
     assets,
-    bankAccounts,
     business,
     calcState.result,
+    customInvoiceNumber,
     customerSnapshot,
     dueDate,
     initialInvoice,
@@ -933,11 +1164,13 @@ export default function GstInvoiceForm({
     invoiceStatus,
     isCalculationSynced,
     isDirty,
+    itemRows,
+    nextNumberPreview,
     notes,
     paymentTerms,
     placeOfSupplyStateCode,
-    selectedBankAccountId,
     termsAndConditions,
+    workspaceContext,
   ]);
 
   const initialFinancialYear = initialInvoice?.financialYear ?? null;
@@ -1074,8 +1307,12 @@ export default function GstInvoiceForm({
             mode={mode}
             invoiceStatus={invoiceStatus}
             invoiceNumber={initialInvoice?.invoiceNumber || null}
+            customInvoiceNumber={customInvoiceNumber}
+            invoiceSeriesPrefix={workspaceContext?.prefix || null}
             nextNumberPreview={nextNumberPreview}
             nextNumberError={nextNumberError}
+            checkingNumber={effectiveCheckingNumber}
+            numberAvailability={effectiveNumberAvailability}
             invoiceDate={invoiceDate}
             dueDate={dueDate}
             paymentTerms={paymentTerms}
@@ -1086,6 +1323,15 @@ export default function GstInvoiceForm({
             financialYear={currentFyDisplay}
             isIssuedOrReported={isIssuedOrReported}
             revisionNumber={revisionNumber}
+            customers={customers}
+            selectedCustomerId={selectedCustomerId}
+            onSelectCustomer={handleSelectCustomer}
+            onOpenNewCustomer={() => setCreateCustomerModalOpen(true)}
+            onCustomInvoiceNumberChange={(v) => {
+              hasEditedInvoiceNumberRef.current = true;
+              setCustomInvoiceNumber(v.toUpperCase());
+              markDirty();
+            }}
             onInvoiceDateChange={(v) => {
               setInvoiceDate(v);
               markDirty();
@@ -1105,11 +1351,11 @@ export default function GstInvoiceForm({
           />
 
           <GstCustomerSection
-            customers={customers}
             selectedCustomerId={selectedCustomerId}
             customerSnapshot={customerSnapshot}
             isIssuedOrReported={isIssuedOrReported}
-            onSelectCustomer={handleSelectCustomer}
+            createModalOpen={createCustomerModalOpen}
+            onCloseCreateModal={() => setCreateCustomerModalOpen(false)}
             onCustomerCreated={(created) => {
               setCustomers((prev) => [created, ...prev]);
               handleSelectCustomer(created);
@@ -1132,22 +1378,42 @@ export default function GstInvoiceForm({
             products={products}
             disabled={isIssuedOrReported}
             onAddRow={handleAddRow}
+            onQuickAddProduct={handleQuickAddProduct}
             onUpdateRow={handleUpdateRow}
             onRemoveRow={handleRemoveRow}
           />
 
           <GstBankAccountSection
-            bankAccounts={bankAccounts}
-            selectedBankAccountId={selectedBankAccountId}
-            onSelectBankAccount={(id) => {
-              setSelectedBankAccountId(id);
-              markDirty();
-            }}
+            businessBankDetails={
+              workspaceContext?.bankDetails ||
+              (business?.bankDetails
+                ? {
+                    paymentAccountId: null,
+                    bankName: business.bankDetails.bankName || null,
+                    accountHolderName: business.bankDetails.accountHolderName || null,
+                    accountNumber: business.bankDetails.accountNumber || null,
+                    ifsc: business.bankDetails.ifsc || null,
+                    branch: business.bankDetails.branch || null,
+                  }
+                : null)
+            }
+            bankDetailsComplete={Boolean(
+              workspaceContext
+                ? workspaceContext.bankDetailsComplete
+                : business?.bankDetails?.bankName &&
+                    business?.bankDetails?.accountHolderName &&
+                    business?.bankDetails?.accountNumber &&
+                    business?.bankDetails?.ifsc
+            )}
+            missingBankFields={workspaceContext?.missingBankFields || []}
             frozenBankSnapshot={initialInvoice?.bankAccountSnapshot || null}
             isFinalized={invoiceStatus === 'FINALIZED'}
-            isIssuedOrReported={isIssuedOrReported}
-            activeSignatureAsset={assets.signature}
+            hasSignatoryAsset={Boolean(
+              workspaceContext?.assets?.authorizedSignatureReady ??
+                (assets.signature?.secureUrl || assets.stamp?.secureUrl)
+            )}
             frozenSignatureUrl={initialInvoice?.assetSnapshot?.signature?.secureUrl || null}
+            frozenStampUrl={initialInvoice?.assetSnapshot?.stamp?.secureUrl || null}
           />
 
           {/* Section 5: Terms & Conditions + Notes */}
@@ -1222,18 +1488,67 @@ export default function GstInvoiceForm({
                     key={`${idx}-${term}`}
                     className="flex items-center justify-between gap-2 px-3 py-1.5 bg-surface-2-app/50 border border-border-light rounded-lg text-xs text-text-primary"
                   >
-                    <span>{term}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTermsAndConditions((prev) => prev.filter((_, i) => i !== idx));
-                        markDirty();
-                      }}
-                      aria-label="Remove term"
-                      className="text-text-muted hover:text-danger-app cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {editingTermIdx === idx ? (
+                      <div className="flex-1 flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={editingTermText}
+                          onChange={(e) => setEditingTermText(e.target.value)}
+                          aria-label={`Edit term ${idx + 1}`}
+                          className="flex-1 px-2.5 py-1 bg-surface-app border border-border-focus rounded text-xs text-text-primary focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const updated = editingTermText.trim();
+                            if (updated) {
+                              setTermsAndConditions((prev) =>
+                                prev.map((item, i) => (i === idx ? updated : item))
+                              );
+                              markDirty();
+                            }
+                            setEditingTermIdx(null);
+                            setEditingTermText('');
+                          }}
+                          aria-label="Save term"
+                          className="text-success-app hover:opacity-80 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <span>{term}</span>
+                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {editingTermIdx !== idx && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingTermIdx(idx);
+                            setEditingTermText(term);
+                          }}
+                          aria-label="Edit term"
+                          className="text-text-muted hover:text-primary-700 cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (editingTermIdx === idx) {
+                            setEditingTermIdx(null);
+                            setEditingTermText('');
+                          }
+                          setTermsAndConditions((prev) => prev.filter((_, i) => i !== idx));
+                          markDirty();
+                        }}
+                        aria-label="Remove term"
+                        className="text-text-muted hover:text-danger-app cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </li>
                 ))}
               </ul>
@@ -1540,13 +1855,23 @@ export default function GstInvoiceForm({
           </div>
         </div>
 
-        {/* Right Column: Live Structured Preview */}
+        {/* Right Column: Live Structured A4 Preview */}
         <div
           className={`xl:col-span-5 xl:sticky xl:top-4 ${
             mobilePreviewOpen ? 'block' : 'hidden xl:block'
           }`}
         >
-          <GstInvoicePreview data={previewData} />
+          <GstInvoicePreview
+            data={previewData}
+            title="Live Bill Preview"
+            isCalculating={calcState.calculating}
+            isTotalsPending={
+              hasEnteredLineContent &&
+              !isCalculationSynced &&
+              !(invoiceStatus === 'FINALIZED' && !isDirty)
+            }
+            numberUnavailableReason={nextNumberError}
+          />
         </div>
       </div>
 

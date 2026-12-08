@@ -1,23 +1,57 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import fsPromises from 'fs/promises';
+import os from 'os';
+import path from 'path';
 import { Types } from 'mongoose';
 import { v2 as cloudinary } from 'cloudinary';
+import { env } from '../../config/env';
 import { Asset } from '../../database/models/Asset';
 import { AuditLog } from '../../database/models/AuditLog';
 import { Business, IBusiness } from '../../database/models/Business';
 import { Customer, ICustomer } from '../../database/models/Customer';
 import { IInvoice, Invoice, SupplyType } from '../../database/models/Invoice';
+
+type DocumentHistoryEntry = NonNullable<NonNullable<IInvoice['document']>['history']>[number];
 import { InvoiceRevision } from '../../database/models/InvoiceRevision';
 import { Payment } from '../../database/models/Payment';
 import { PaymentAccount } from '../../database/models/PaymentAccount';
 import { Product } from '../../database/models/Product';
 import { AppError } from '../../middleware/errorHandler';
+
+function normalizeCustomGstInvoiceNumber(raw: string): string {
+  const normalized = String(raw || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toUpperCase();
+  if (!normalized) {
+    throw new AppError('GST invoice number cannot be empty', 400, 'INVALID_GST_INVOICE_NUMBER');
+  }
+  if (normalized.length > 64) {
+    throw new AppError(
+      'GST invoice number cannot exceed 64 characters',
+      400,
+      'INVALID_GST_INVOICE_NUMBER'
+    );
+  }
+  if (!/^[A-Z0-9][A-Z0-9\s\-/]*[A-Z0-9]$/.test(normalized) && !/^[A-Z0-9]+$/.test(normalized)) {
+    throw new AppError(
+      'GST invoice number may contain letters, numbers, hyphens, slashes, and internal spaces only',
+      400,
+      'INVALID_GST_INVOICE_NUMBER'
+    );
+  }
+  return normalized;
+}
 import { isCloudinaryConfigured } from '../../services/cloudinary';
+import { DocumentGenerationService } from '../../services/DocumentGenerationService';
 import {
   CalculatedGstInvoiceItem,
   GstCalculationItemInput,
   GstCalculationResult,
   GstInvoiceCalculationService,
 } from '../../services/GstInvoiceCalculationService';
+import { GST_TEMPLATE_VERSION, GstInvoiceRenderService } from '../../services/GstInvoiceRenderService';
 import { GstNumberingService } from '../../services/GstNumberingService';
 import { deriveIndianFinancialYear } from '../../utils/financialYear';
 import {
@@ -93,6 +127,182 @@ STATE_NAME_TO_CODE_MAP['andhra pradesh'] = '37';
 STATE_NAME_TO_CODE_MAP['jammu and kashmir'] = '01';
 
 const LOCK_TTL_MS = 60_000;
+const GST_PDF_CACHE_ROOT = path.join(os.tmpdir(), 'jayramji_gst_pdf_cache');
+
+export interface GeneratedGstDocumentArtifact {
+  pdfBuffer: Buffer;
+  pngBuffer?: Buffer;
+  filename: string;
+  revisionNumber: number;
+  templateVersion: string;
+  checksum: string;
+  cached: boolean;
+  pageCount?: number;
+}
+
+const inFlightGstDocumentJobs = new Map<string, Promise<GeneratedGstDocumentArtifact>>();
+
+function sanitizeCacheSegment(value: string): string {
+  return String(value || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+export function buildSanitizedGstPdfFilename(invoice: {
+  invoiceNumber?: string | null;
+  _id?: Types.ObjectId | string;
+}): string {
+  const rawBase =
+    typeof invoice.invoiceNumber === 'string' && invoice.invoiceNumber.trim()
+      ? invoice.invoiceNumber.trim()
+      : `GST-DRAFT-${invoice._id ? invoice._id.toString().slice(-6) : 'INVOICE'}`;
+  const cleaned = rawBase.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim();
+  return `${cleaned || 'GST-INVOICE'}.pdf`;
+}
+
+function getLocalGstCacheFilePath(
+  businessId: string,
+  invoiceId: string,
+  revisionNumber: number,
+  templateVersion: string,
+  ext: 'pdf' | 'png'
+): string {
+  return path.join(
+    GST_PDF_CACHE_ROOT,
+    sanitizeCacheSegment(businessId),
+    sanitizeCacheSegment(invoiceId),
+    `rev-${revisionNumber}-${sanitizeCacheSegment(templateVersion)}.${ext}`
+  );
+}
+
+async function writeLocalGstCache(
+  businessId: string,
+  invoiceId: string,
+  revisionNumber: number,
+  templateVersion: string,
+  pdfBuffer: Buffer,
+  pngBuffer?: Buffer
+): Promise<void> {
+  try {
+    const pdfPath = getLocalGstCacheFilePath(businessId, invoiceId, revisionNumber, templateVersion, 'pdf');
+    await fsPromises.mkdir(path.dirname(pdfPath), { recursive: true });
+    await fsPromises.writeFile(pdfPath, pdfBuffer);
+    if (pngBuffer && pngBuffer.length > 0) {
+      const pngPath = getLocalGstCacheFilePath(businessId, invoiceId, revisionNumber, templateVersion, 'png');
+      await fsPromises.writeFile(pngPath, pngBuffer);
+    }
+  } catch (cacheErr) {
+    console.warn('Failed to write local GST PDF cache:', cacheErr);
+  }
+}
+
+async function readVerifiedLocalGstCache(
+  businessId: string,
+  invoiceId: string,
+  revisionNumber: number,
+  templateVersion: string,
+  expectedChecksum: string | null | undefined,
+  ext: 'pdf' | 'png'
+): Promise<Buffer | null> {
+  try {
+    const filePath = getLocalGstCacheFilePath(businessId, invoiceId, revisionNumber, templateVersion, ext);
+    if (!fs.existsSync(filePath)) {
+      return null;
+    }
+    const buf = await fsPromises.readFile(filePath);
+    if (buf.length < 16) return null;
+    if (ext === 'pdf') {
+      if (!buf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+        return null;
+      }
+      if (expectedChecksum) {
+        const digest = crypto.createHash('sha256').update(buf).digest('hex');
+        if (digest !== expectedChecksum) return null;
+      }
+    } else {
+      if (
+        buf[0] !== 0x89 ||
+        buf[1] !== 0x50 ||
+        buf[2] !== 0x4e ||
+        buf[3] !== 0x47
+      ) {
+        return null;
+      }
+    }
+    return buf;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchRealRemoteDocumentBuffer(
+  secureUrl: string,
+  expectedChecksum?: string | null
+): Promise<Buffer | null> {
+  if (!secureUrl || secureUrl.includes('/mock-cloud/')) {
+    return null;
+  }
+  try {
+    const parsed = new URL(secureUrl);
+    if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'res.cloudinary.com') {
+      return null;
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch(secureUrl, { signal: controller.signal });
+      if (!response.ok) return null;
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.length < 16 || !buf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+        return null;
+      }
+      if (expectedChecksum) {
+        const digest = crypto.createHash('sha256').update(buf).digest('hex');
+        if (digest !== expectedChecksum) return null;
+      }
+      return buf;
+    } finally {
+      clearTimeout(timeout);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function buildDocumentHistoryEntry(pdfDoc: IInvoice['document']['pdf'] | null | undefined): DocumentHistoryEntry | null {
+  if (!pdfDoc || pdfDoc.status !== 'READY') {
+    return null;
+  }
+  if (!pdfDoc.storageKey && !pdfDoc.secureUrl && !pdfDoc.checksum) {
+    return null;
+  }
+  return {
+    revisionNumber: pdfDoc.revisionNumber || 1,
+    templateVersion: pdfDoc.templateVersion || GST_TEMPLATE_VERSION,
+    storageKey: pdfDoc.storageKey || '',
+    secureUrl: pdfDoc.secureUrl || '',
+    checksum: pdfDoc.checksum || '',
+    generatedAt: pdfDoc.generatedAt || new Date(),
+  };
+}
+
+function mergeDocumentHistory(
+  existingHistory: DocumentHistoryEntry[] | null | undefined,
+  entry: DocumentHistoryEntry | null
+): DocumentHistoryEntry[] {
+  const list = Array.isArray(existingHistory) ? [...existingHistory] : [];
+  if (!entry) return list;
+
+  const alreadyRecorded = list.some(
+    (item) =>
+      item.revisionNumber === entry.revisionNumber &&
+      item.templateVersion === entry.templateVersion &&
+      item.checksum === entry.checksum &&
+      item.storageKey === entry.storageKey
+  );
+  if (!alreadyRecorded) {
+    list.push(entry);
+  }
+  return list;
+}
 
 function normalizeStateCode(raw?: string | null): string | null {
   if (!raw || typeof raw !== 'string') return null;
@@ -413,61 +623,119 @@ async function resolveCustomerAndSupplyContext(params: {
   };
 }
 
+function normalizeOptionalBankString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+export function resolveBusinessBankDetails(business: IBusiness): {
+  snapshot: GstBankSnapshotDto | null;
+  isComplete: boolean;
+  missingFields: string[];
+} {
+  const bankName = normalizeOptionalBankString(business.bankDetails?.bankName);
+  const accountHolderName = normalizeOptionalBankString(business.bankDetails?.accountHolderName);
+  const accountNumber = normalizeOptionalBankString(business.bankDetails?.accountNumber);
+  const rawIfsc = normalizeOptionalBankString(business.bankDetails?.ifsc);
+  const ifsc = rawIfsc ? rawIfsc.toUpperCase() : null;
+  const branch = normalizeOptionalBankString(business.bankDetails?.branch);
+
+  const missingFields: string[] = [];
+  if (!bankName) missingFields.push('Bank Name');
+  if (!accountHolderName) missingFields.push('Account Holder Name');
+  if (!accountNumber) missingFields.push('Account Number');
+  if (!ifsc) missingFields.push('IFSC Code');
+
+  const hasAny = Boolean(bankName || accountHolderName || accountNumber || ifsc || branch);
+  return {
+    snapshot: hasAny
+      ? {
+          paymentAccountId: null,
+          bankName,
+          accountHolderName,
+          accountNumber,
+          ifsc,
+          branch,
+        }
+      : null,
+    isComplete: missingFields.length === 0,
+    missingFields,
+  };
+}
+
 async function resolveBankSnapshot(
-  businessId: string,
+  business: IBusiness,
   selectedBankAccountId?: string | null,
-  requireSelection = false
+  requireComplete = false
 ): Promise<{
   selectedBankAccountId: Types.ObjectId | null;
   bankAccountSnapshot: GstBankSnapshotDto | null;
 }> {
-  if (!selectedBankAccountId) {
-    if (requireSelection) {
-      throw new AppError('A receiving bank account must be selected to finalize a GST invoice', 400, 'BANK_ACCOUNT_REQUIRED');
+  const businessId = business._id.toString();
+
+  // Explicit selectedBankAccountId preserves compatibility with historical/API callers
+  if (selectedBankAccountId) {
+    const bankAcc = await PaymentAccount.findOne({
+      _id: selectedBankAccountId,
+      businessId,
+      deletedAt: null,
+    });
+
+    if (!bankAcc) {
+      throw new AppError('Selected bank account not found or belongs to another business', 404, 'BANK_ACCOUNT_NOT_FOUND');
     }
-    return { selectedBankAccountId: null, bankAccountSnapshot: null };
+    if (!bankAcc.active) {
+      throw new AppError('Selected bank account is inactive', 400, 'INACTIVE_BANK_ACCOUNT');
+    }
+    if (bankAcc.type !== 'BANK') {
+      throw new AppError('Selected GST invoice receiving account must have type BANK', 400, 'INVALID_BANK_ACCOUNT_TYPE');
+    }
+
+    const snapshot: GstBankSnapshotDto = {
+      paymentAccountId: bankAcc._id.toString(),
+      bankName: bankAcc.bankName || bankAcc.name || null,
+      accountHolderName: bankAcc.accountHolderName || null,
+      accountNumber: bankAcc.accountNumber || bankAcc.maskedAccountNumber || null,
+      ifsc: bankAcc.ifsc || null,
+      branch: bankAcc.branch || null,
+    };
+
+    return {
+      selectedBankAccountId: bankAcc._id,
+      bankAccountSnapshot: snapshot,
+    };
   }
 
-  const bankAcc = await PaymentAccount.findOne({
-    _id: selectedBankAccountId,
-    businessId,
-    deletedAt: null,
-  });
-
-  if (!bankAcc) {
-    throw new AppError('Selected bank account not found or belongs to another business', 404, 'BANK_ACCOUNT_NOT_FOUND');
+  // Default authoritative source: Settings -> Business Profile -> Bank Details
+  const bizBank = resolveBusinessBankDetails(business);
+  if (requireComplete && !bizBank.isComplete) {
+    throw new AppError(
+      `Business bank details (${bizBank.missingFields.join(', ')}) must be configured under Settings → Business Profile before finalizing a GST invoice`,
+      400,
+      'BUSINESS_BANK_DETAILS_REQUIRED',
+      { missingFields: bizBank.missingFields }
+    );
   }
-  if (!bankAcc.active) {
-    throw new AppError('Selected bank account is inactive', 400, 'INACTIVE_BANK_ACCOUNT');
-  }
-  if (bankAcc.type !== 'BANK') {
-    throw new AppError('Selected GST invoice receiving account must have type BANK', 400, 'INVALID_BANK_ACCOUNT_TYPE');
-  }
-
-  const snapshot: GstBankSnapshotDto = {
-    paymentAccountId: bankAcc._id.toString(),
-    bankName: bankAcc.bankName || bankAcc.name || null,
-    accountHolderName: bankAcc.accountHolderName || null,
-    accountNumber: bankAcc.accountNumber || bankAcc.maskedAccountNumber || null,
-    ifsc: bankAcc.ifsc || null,
-    branch: bankAcc.branch || null,
-  };
 
   return {
-    selectedBankAccountId: bankAcc._id,
-    bankAccountSnapshot: snapshot,
+    selectedBankAccountId: null,
+    bankAccountSnapshot: bizBank.snapshot,
   };
 }
 
-async function resolveAssetsSnapshot(businessId: string, requireSignature: boolean) {
+async function resolveAssetsSnapshot(businessId: string, requireSignatoryAsset: boolean) {
   const activeAssets = await Asset.find({ businessId, active: true });
   const logo = activeAssets.find((a) => a.type === 'LOGO') || null;
-  const stamp = activeAssets.find((a) => a.type === 'STAMP') || null;
-  const signature = activeAssets.find((a) => a.type === 'SIGNATURE') || null;
+  const activeStamp = activeAssets.find((a) => a.type === 'STAMP') || null;
+  const activeSignature = activeAssets.find((a) => a.type === 'SIGNATURE') || null;
 
-  if (requireSignature && !signature) {
+  // Either an active SIGNATURE asset or an active STAMP asset satisfies signatory availability
+  const hasSignatoryAsset = Boolean(activeSignature) || Boolean(activeStamp);
+
+  if (requireSignatoryAsset && !hasSignatoryAsset) {
     throw new AppError(
-      'An active signature asset is required before finalizing a GST invoice',
+      'An active signature or stamp asset is required before finalizing a GST invoice',
       400,
       'SIGNATURE_ASSET_REQUIRED'
     );
@@ -477,11 +745,19 @@ async function resolveAssetsSnapshot(businessId: string, requireSignature: boole
     logo: logo
       ? { assetId: logo._id, cloudinaryPublicId: logo.cloudinaryPublicId, secureUrl: logo.secureUrl }
       : null,
-    stamp: stamp
-      ? { assetId: stamp._id, cloudinaryPublicId: stamp.cloudinaryPublicId, secureUrl: stamp.secureUrl }
+    stamp: activeStamp
+      ? {
+          assetId: activeStamp._id,
+          cloudinaryPublicId: activeStamp.cloudinaryPublicId,
+          secureUrl: activeStamp.secureUrl,
+        }
       : null,
-    signature: signature
-      ? { assetId: signature._id, cloudinaryPublicId: signature.cloudinaryPublicId, secureUrl: signature.secureUrl }
+    signature: activeSignature
+      ? {
+          assetId: activeSignature._id,
+          cloudinaryPublicId: activeSignature.cloudinaryPublicId,
+          secureUrl: activeSignature.secureUrl,
+        }
       : null,
   };
 }
@@ -908,6 +1184,35 @@ function uploadPaymentProofBuffer(buffer: Buffer, options: Record<string, any>):
   });
 }
 
+async function findConflictingGstInvoiceNumber(
+  businessId: string,
+  normalizedNumber: string,
+  excludeInvoiceId?: string
+): Promise<boolean> {
+  const match = normalizedNumber.match(/^(.+)-(\d+)$/);
+  const numberConditions: Record<string, any>[] = [{ invoiceNumber: normalizedNumber }];
+  if (match) {
+    const [, prefixPart, digitsPart] = match;
+    const numericSeq = parseInt(digitsPart, 10);
+    if (Number.isInteger(numericSeq) && numericSeq >= 1) {
+      const escapedPrefix = prefixPart.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      numberConditions.push({
+        invoiceType: 'GST',
+        invoiceNumber: new RegExp(`^${escapedPrefix}-0*${numericSeq}$`, 'i'),
+      });
+    }
+  }
+
+  const query: Record<string, any> = {
+    businessId,
+    $or: numberConditions,
+  };
+  if (excludeInvoiceId && Types.ObjectId.isValid(excludeInvoiceId)) {
+    query._id = { $ne: new Types.ObjectId(excludeInvoiceId) };
+  }
+  return Boolean(await Invoice.exists(query));
+}
+
 export class GstInvoiceService {
   public static async getNextNumber(businessId: string) {
     const result = await GstNumberingService.peekNextNumber({ businessId });
@@ -915,7 +1220,97 @@ export class GstInvoiceService {
       nextNumber: result.invoiceNumber,
       sequenceNumber: result.nextNumber,
       prefix: result.prefix,
+      padLength: result.padLength,
       isInitialized: result.isInitialized,
+    };
+  }
+
+  public static async checkNumberAvailability(
+    businessId: string,
+    rawInvoiceNumber: string,
+    excludeInvoiceId?: string
+  ) {
+    const normalized = normalizeCustomGstInvoiceNumber(rawInvoiceNumber);
+    const conflict = await findConflictingGstInvoiceNumber(
+      businessId,
+      normalized,
+      excludeInvoiceId
+    );
+    return {
+      invoiceNumber: normalized,
+      available: !conflict,
+    };
+  }
+
+  public static async getWorkspaceContext(businessId: string) {
+    const business = await Business.findOne({ _id: businessId, status: 'ACTIVE' });
+    if (!business) {
+      throw new AppError('Active business workspace not found', 404, 'NOT_FOUND');
+    }
+
+    let nextNumberData: {
+      nextNumber: string | null;
+      sequenceNumber: number | null;
+      prefix: string | null;
+      isInitialized: boolean;
+      error: string | null;
+    } = {
+      nextNumber: null,
+      sequenceNumber: null,
+      prefix: null,
+      isInitialized: false,
+      error: null,
+    };
+
+    try {
+      const peek = await GstNumberingService.peekNextNumber({ businessId });
+      nextNumberData = {
+        nextNumber: peek.invoiceNumber,
+        sequenceNumber: peek.nextNumber,
+        prefix: peek.prefix,
+        isInitialized: peek.isInitialized,
+        error: null,
+      };
+    } catch (err: any) {
+      nextNumberData.error = err?.message || 'GST numbering series is not initialized';
+    }
+
+    const bizBank = resolveBusinessBankDetails(business);
+    const activeAssets = await Asset.find({ businessId, active: true });
+    const rawLogo = activeAssets.find((a) => a.type === 'LOGO') || null;
+    const rawStamp = activeAssets.find((a) => a.type === 'STAMP') || null;
+    const rawSignature = activeAssets.find((a) => a.type === 'SIGNATURE') || null;
+    const hasSignatoryAsset = Boolean(rawSignature) || Boolean(rawStamp);
+
+    return {
+      ...nextNumberData,
+      bankDetails: bizBank.snapshot,
+      bankDetailsComplete: bizBank.isComplete,
+      missingBankFields: bizBank.missingFields,
+      assets: {
+        logo: rawLogo
+          ? {
+              assetId: rawLogo._id.toString(),
+              cloudinaryPublicId: rawLogo.cloudinaryPublicId,
+              secureUrl: rawLogo.secureUrl,
+            }
+          : null,
+        stamp: rawStamp
+          ? {
+              assetId: rawStamp._id.toString(),
+              cloudinaryPublicId: rawStamp.cloudinaryPublicId,
+              secureUrl: rawStamp.secureUrl,
+            }
+          : null,
+        signature: rawSignature
+          ? {
+              assetId: rawSignature._id.toString(),
+              cloudinaryPublicId: rawSignature.cloudinaryPublicId,
+              secureUrl: rawSignature.secureUrl,
+            }
+          : null,
+        authorizedSignatureReady: hasSignatoryAsset,
+      },
     };
   }
 
@@ -972,7 +1367,7 @@ export class GstInvoiceService {
     const customerSnapshot = mergeCustomerSnapshotOverride(baseCustomerSnapshot, input.customerSnapshot);
 
     const { selectedBankAccountId, bankAccountSnapshot } = await resolveBankSnapshot(
-      businessId,
+      business,
       input.selectedBankAccountId || null,
       false
     );
@@ -1016,7 +1411,13 @@ export class GstInvoiceService {
       supplyType,
       selectedBankAccountId,
       bankAccountSnapshot: bankAccountSnapshot || undefined,
-      gstMetadata: calcResult.gstMetadata,
+      gstMetadata: {
+        ...calcResult.gstMetadata,
+        preferredInvoiceNumber:
+          input.customInvoiceNumber && input.customInvoiceNumber.trim() !== ''
+            ? normalizeCustomGstInvoiceNumber(input.customInvoiceNumber)
+            : null,
+      },
       taxMode: 'NONE',
       defaultTaxRateBps: 0,
       discount: { type: 'NONE', value: 0 },
@@ -1169,6 +1570,52 @@ export class GstInvoiceService {
 
   public static async getGstInvoicePreview(businessId: string, invoiceId: string): Promise<GstPreviewDto> {
     const invoice = await this.getGstInvoiceById(businessId, invoiceId);
+    if (invoice.status === 'DRAFT') {
+      const [business, freshAssets] = await Promise.all([
+        Business.findOne({ _id: businessId, status: 'ACTIVE' }),
+        resolveAssetsSnapshot(businessId, false),
+      ]);
+      const dto = this.buildGstPreviewDto(invoice);
+      if (invoice.gstMetadata?.preferredInvoiceNumber) {
+        dto.invoice.invoiceNumber = invoice.gstMetadata.preferredInvoiceNumber;
+      }
+      if (business && !invoice.selectedBankAccountId) {
+        const bizBank = resolveBusinessBankDetails(business);
+        if (bizBank.snapshot) {
+          dto.bankDetails = bizBank.snapshot;
+        }
+      }
+      if (business) {
+        dto.business = {
+          ...(dto.business || {}),
+          displayName: business.displayName || business.name,
+          name: business.name,
+          tagline: business.tagline || null,
+          address: {
+            ...(dto.business?.address || {}),
+            line1: business.address?.line1 || null,
+            line2: business.address?.line2 || null,
+            displayAddress: business.address?.displayAddress || null,
+            city: business.address?.city || null,
+            state: business.address?.state || null,
+            stateCode: business.address?.stateCode || dto.business?.address?.stateCode || null,
+            postalCode: business.address?.postalCode || null,
+            country: business.address?.country || 'India',
+          },
+          contact: {
+            phone: business.contact?.phone || null,
+            email: business.contact?.email || null,
+            website: business.contact?.website || null,
+          },
+          taxProfile: {
+            gstin: business.taxProfile?.gstin || dto.business?.taxProfile?.gstin || null,
+            pan: business.taxProfile?.pan || dto.business?.taxProfile?.pan || null,
+          },
+        };
+      }
+      dto.assets = freshAssets;
+      return dto;
+    }
     return this.buildGstPreviewDto(invoice);
   }
 
@@ -1272,8 +1719,13 @@ export class GstInvoiceService {
         status: invoice.paymentSummary?.status || 'UNPAID',
       },
       renderContract: {
-        pdfAvailable: false,
-        message: 'GST invoice PDF generation is scheduled for Phase 6',
+        pdfAvailable: invoice.status !== 'DRAFT',
+        message:
+          invoice.status === 'DRAFT'
+            ? 'Draft invoice preview — finalize invoice to issue official GST tax invoice PDF'
+            : invoice.document?.pdf?.status === 'READY'
+            ? 'Official GST tax invoice PDF ready'
+            : 'Official GST tax invoice PDF generated on demand',
       },
     };
   }
@@ -1357,7 +1809,10 @@ export class GstInvoiceService {
     const targetDueDateInput = updates.dueDate !== undefined ? updates.dueDate : invoice.dueDate;
     const { invoiceDate, dueDate } = validateDates(rawInvoiceDate, targetDueDateInput);
 
-    const { supplierStateCode } = await resolveSupplierContext(businessId, isFinalized);
+    const { business: currentBusiness, supplierStateCode } = await resolveSupplierContext(
+      businessId,
+      isFinalized
+    );
 
     const customerChanged =
       updates.customerId !== undefined &&
@@ -1409,7 +1864,7 @@ export class GstInvoiceService {
 
     if (updates.selectedBankAccountId !== undefined) {
       const bankResolved = await resolveBankSnapshot(
-        businessId,
+        currentBusiness,
         updates.selectedBankAccountId,
         isFinalized
       );
@@ -1418,6 +1873,10 @@ export class GstInvoiceService {
       bankChanged =
         (updates.selectedBankAccountId || null) !==
         (invoice.selectedBankAccountId ? invoice.selectedBankAccountId.toString() : null);
+    } else if (!isFinalized && !invoice.selectedBankAccountId) {
+      // Keep unfinalized drafts aligned with current Business.bankDetails
+      const bizBank = resolveBusinessBankDetails(currentBusiness);
+      nextBankSnapshot = bizBank.snapshot as any;
     }
 
     const rawItemsToCalculate: GstInvoiceItemInput[] = updates.items
@@ -1490,6 +1949,13 @@ export class GstInvoiceService {
       const draftBusinessSnapshot = buildBusinessSnapshot(business, supplierStateCode, supplierGstin, nextPaymentTerms ?? null);
       const draftAssetSnapshot = await resolveAssetsSnapshot(businessId, false);
 
+      const nextPreferredNumber =
+        updates.customInvoiceNumber !== undefined
+          ? updates.customInvoiceNumber && updates.customInvoiceNumber.trim() !== ''
+            ? normalizeCustomGstInvoiceNumber(updates.customInvoiceNumber)
+            : null
+          : invoice.gstMetadata?.preferredInvoiceNumber ?? null;
+
       const updatedDraft = await Invoice.findOneAndUpdate(
         {
           _id: invoice._id,
@@ -1512,7 +1978,10 @@ export class GstInvoiceService {
             bankAccountSnapshot: nextBankSnapshot || undefined,
             items: dbItems,
             totals: calcResult.totals,
-            gstMetadata: calcResult.gstMetadata,
+            gstMetadata: {
+              ...calcResult.gstMetadata,
+              preferredInvoiceNumber: nextPreferredNumber,
+            },
             amountInWords: calcResult.amountInWords,
             paymentTerms: nextPaymentTerms,
             termsAndConditions: nextTermsAndConditions,
@@ -1537,6 +2006,9 @@ export class GstInvoiceService {
 
     // Finalized edit: preserve historical businessSnapshot, assetSnapshot, and invoiceNumber; optimistic concurrency guard on revisionNumber
     const nextRevisionNumber = currentRevisionNumber + 1;
+    const existingHistoryEntry = buildDocumentHistoryEntry(invoice.document?.pdf);
+    const updatedDocumentHistory = mergeDocumentHistory(invoice.document?.history, existingHistoryEntry);
+
     const updatedFinalized = await Invoice.findOneAndUpdate(
       {
         _id: invoice._id,
@@ -1565,7 +2037,10 @@ export class GstInvoiceService {
           paymentSummary: nextPaymentSummary,
           revisionNumber: nextRevisionNumber,
           'document.snapshot.status': 'NOT_GENERATED',
+          'document.snapshot.errorMessage': null,
           'document.pdf.status': 'NOT_GENERATED',
+          'document.pdf.errorMessage': null,
+          'document.history': updatedDocumentHistory,
         },
       },
       { new: true, runValidators: true }
@@ -1767,7 +2242,7 @@ export class GstInvoiceService {
           : null;
 
       const { selectedBankAccountId, bankAccountSnapshot } = await resolveBankSnapshot(
-        businessId,
+        business,
         effectiveBankAccountId,
         true
       );
@@ -1810,11 +2285,47 @@ export class GstInvoiceService {
         validateAccount: true,
       });
 
-      // 3. Allocate or recover pre-allocated GST number atomically
+      // 3. Allocate or honor custom GST invoice number atomically
       let finalInvoiceNumber = lockedDraft.finalizationOperation?.allocatedInvoiceNumber || null;
       if (!finalInvoiceNumber) {
-        const allocated = await GstNumberingService.allocateNextNumber({ businessId });
-        finalInvoiceNumber = allocated.invoiceNumber;
+        const requestedCustomRaw =
+          input.customInvoiceNumber !== undefined
+            ? input.customInvoiceNumber
+            : lockedDraft.gstMetadata?.preferredInvoiceNumber ?? null;
+
+        let useAtomicAllocation = true;
+        if (requestedCustomRaw && String(requestedCustomRaw).trim() !== '') {
+          const normalizedCustom = normalizeCustomGstInvoiceNumber(String(requestedCustomRaw));
+          let peekedNext: string | null = null;
+          try {
+            const peek = await GstNumberingService.peekNextNumber({ businessId });
+            peekedNext = peek.invoiceNumber;
+          } catch {
+            peekedNext = null;
+          }
+
+          if (!peekedNext || normalizedCustom !== peekedNext) {
+            const conflict = await findConflictingGstInvoiceNumber(
+              businessId,
+              normalizedCustom,
+              lockedDraft._id.toString()
+            );
+            if (conflict) {
+              throw new AppError(
+                `GST invoice number ${normalizedCustom} is already in use. Please choose another number.`,
+                409,
+                'INVOICE_NUMBER_ALREADY_EXISTS'
+              );
+            }
+            useAtomicAllocation = false;
+            finalInvoiceNumber = normalizedCustom;
+          }
+        }
+
+        if (useAtomicAllocation) {
+          const allocated = await GstNumberingService.allocateNextNumber({ businessId });
+          finalInvoiceNumber = allocated.invoiceNumber;
+        }
 
         // Immediately checkpoint allocated number so retry after crash never skips/doubles numbers
         await Invoice.updateOne(
@@ -2077,6 +2588,9 @@ export class GstInvoiceService {
     const previousStatus = existing.status;
     const cancelledAt = new Date();
     const nextRevisionNumber = previousStatus === 'FINALIZED' ? (existing.revisionNumber || 1) + 1 : existing.revisionNumber || 1;
+    const existingHistoryEntry =
+      previousStatus === 'FINALIZED' ? buildDocumentHistoryEntry(existing.document?.pdf) : null;
+    const updatedDocumentHistory = mergeDocumentHistory(existing.document?.history, existingHistoryEntry);
 
     const updated = await Invoice.findOneAndUpdate(
       {
@@ -2092,6 +2606,15 @@ export class GstInvoiceService {
           cancelledAt,
           cancellationReason: trimmedReason,
           revisionNumber: nextRevisionNumber,
+          ...(previousStatus === 'FINALIZED'
+            ? {
+                'document.snapshot.status': 'NOT_GENERATED',
+                'document.snapshot.errorMessage': null,
+                'document.pdf.status': 'NOT_GENERATED',
+                'document.pdf.errorMessage': null,
+                'document.history': updatedDocumentHistory,
+              }
+            : {}),
         },
       },
       { new: true }
@@ -2385,5 +2908,507 @@ export class GstInvoiceService {
         uploadedAt: new Date(),
       },
     };
+  }
+
+  public static async ensureGstInvoicePdf(
+    businessId: string,
+    invoiceId: string,
+    options?: { forceRegenerate?: boolean }
+  ): Promise<GeneratedGstDocumentArtifact> {
+    const invoice = await this.getGstInvoiceById(businessId, invoiceId);
+    const revisionNumber = invoice.revisionNumber || 1;
+    const filename = buildSanitizedGstPdfFilename(invoice);
+    const isDraft = invoice.status === 'DRAFT';
+
+    if (!isDraft && !options?.forceRegenerate) {
+      const pdfDoc = invoice.document?.pdf;
+      const isMatchingReady =
+        pdfDoc?.status === 'READY' &&
+        (pdfDoc.revisionNumber || 1) === revisionNumber &&
+        (pdfDoc.templateVersion || GST_TEMPLATE_VERSION) === GST_TEMPLATE_VERSION;
+
+      if (isMatchingReady) {
+        const localPdf = await readVerifiedLocalGstCache(
+          businessId,
+          invoice._id.toString(),
+          revisionNumber,
+          GST_TEMPLATE_VERSION,
+          pdfDoc?.checksum,
+          'pdf'
+        );
+        if (localPdf) {
+          const localPng = await readVerifiedLocalGstCache(
+            businessId,
+            invoice._id.toString(),
+            revisionNumber,
+            GST_TEMPLATE_VERSION,
+            null,
+            'png'
+          );
+          return {
+            pdfBuffer: localPdf,
+            pngBuffer: localPng || undefined,
+            filename,
+            revisionNumber,
+            templateVersion: GST_TEMPLATE_VERSION,
+            checksum: pdfDoc?.checksum || crypto.createHash('sha256').update(localPdf).digest('hex'),
+            cached: true,
+          };
+        }
+
+        if (pdfDoc?.secureUrl) {
+          const remotePdf = await fetchRealRemoteDocumentBuffer(pdfDoc.secureUrl, pdfDoc.checksum);
+          if (remotePdf) {
+            await writeLocalGstCache(
+              businessId,
+              invoice._id.toString(),
+              revisionNumber,
+              GST_TEMPLATE_VERSION,
+              remotePdf
+            );
+            return {
+              pdfBuffer: remotePdf,
+              filename,
+              revisionNumber,
+              templateVersion: GST_TEMPLATE_VERSION,
+              checksum: pdfDoc.checksum || crypto.createHash('sha256').update(remotePdf).digest('hex'),
+              cached: true,
+            };
+          }
+        }
+      }
+    }
+
+    const jobKey = `${businessId}:${invoice._id.toString()}:rev-${revisionNumber}:${isDraft ? 'draft' : 'official'}`;
+    if (!options?.forceRegenerate && inFlightGstDocumentJobs.has(jobKey)) {
+      return inFlightGstDocumentJobs.get(jobKey)!;
+    }
+
+    const jobPromise = (async (): Promise<GeneratedGstDocumentArtifact> => {
+      const attemptedAt = new Date();
+      if (!isDraft) {
+        await Invoice.updateOne(
+          {
+            _id: invoice._id,
+            businessId,
+            invoiceType: 'GST',
+            revisionNumber,
+          },
+          {
+            $set: {
+              'document.snapshot.status': 'GENERATING',
+              'document.snapshot.lastAttemptedAt': attemptedAt,
+              'document.snapshot.errorMessage': null,
+              'document.pdf.status': 'GENERATING',
+              'document.pdf.lastAttemptedAt': attemptedAt,
+              'document.pdf.errorMessage': null,
+            },
+          }
+        );
+      }
+
+      try {
+        const renderInput = await GstInvoiceRenderService.prepareRenderInput(invoice, {
+          requireSignature: !isDraft,
+        });
+        const html = GstInvoiceRenderService.renderHtml(renderInput);
+
+        if (isDraft) {
+          const buffers = await DocumentGenerationService.generateGstBuffers(html);
+          return {
+            pdfBuffer: buffers.pdfBuffer,
+            pngBuffer: buffers.pngBuffer,
+            filename,
+            revisionNumber,
+            templateVersion: GST_TEMPLATE_VERSION,
+            checksum: buffers.checksum,
+            cached: false,
+            pageCount: buffers.pageCount,
+          };
+        }
+
+        const docResult = await DocumentGenerationService.generateGstDocuments(
+          businessId,
+          invoice._id.toString(),
+          revisionNumber,
+          html
+        );
+        if (!docResult || !docResult.pdfBuffer || !docResult.pngBuffer) {
+          throw new AppError(
+            'Document generator returned incomplete GST artifacts',
+            500,
+            'GST_PDF_GENERATION_FAILED'
+          );
+        }
+
+        await writeLocalGstCache(
+          businessId,
+          invoice._id.toString(),
+          revisionNumber,
+          GST_TEMPLATE_VERSION,
+          docResult.pdfBuffer,
+          docResult.pngBuffer
+        );
+
+        const freshInvoice = await Invoice.findOne({
+          _id: invoice._id,
+          businessId,
+          invoiceType: 'GST',
+        }).select('revisionNumber document');
+
+        const currentRev = freshInvoice?.revisionNumber || revisionNumber;
+        if (currentRev === revisionNumber) {
+          const generatedAt = new Date();
+          const pngChecksum = crypto.createHash('sha256').update(docResult.pngBuffer).digest('hex');
+          const provider = isCloudinaryConfigured ? 'CLOUDINARY' : 'LOCAL_CACHE';
+
+          const historyWithCurrent = mergeDocumentHistory(freshInvoice?.document?.history, {
+            revisionNumber,
+            templateVersion: GST_TEMPLATE_VERSION,
+            storageKey: docResult.pdf.storageKey,
+            secureUrl: docResult.pdf.secureUrl,
+            checksum: docResult.checksum,
+            generatedAt,
+          });
+
+          await Invoice.updateOne(
+            {
+              _id: invoice._id,
+              businessId,
+              invoiceType: 'GST',
+              revisionNumber,
+            },
+            {
+              $set: {
+                'document.snapshot': {
+                  status: 'READY',
+                  provider,
+                  publicId: docResult.snapshot.publicId,
+                  secureUrl: docResult.snapshot.secureUrl,
+                  format: 'png',
+                  width: docResult.snapshot.width,
+                  height: docResult.snapshot.height,
+                  generatedAt,
+                  checksum: pngChecksum,
+                  errorMessage: null,
+                  lastAttemptedAt: attemptedAt,
+                },
+                'document.pdf': {
+                  status: 'READY',
+                  provider,
+                  storageKey: docResult.pdf.storageKey,
+                  secureUrl: docResult.pdf.secureUrl,
+                  revisionNumber,
+                  templateVersion: GST_TEMPLATE_VERSION,
+                  generatedAt,
+                  checksum: docResult.checksum,
+                  errorMessage: null,
+                  lastAttemptedAt: attemptedAt,
+                },
+                'document.history': historyWithCurrent,
+              },
+            }
+          );
+        }
+
+        return {
+          pdfBuffer: docResult.pdfBuffer,
+          pngBuffer: docResult.pngBuffer,
+          filename,
+          revisionNumber,
+          templateVersion: GST_TEMPLATE_VERSION,
+          checksum: docResult.checksum,
+          cached: false,
+          pageCount: docResult.pageCount,
+        };
+      } catch (err: any) {
+        if (!isDraft) {
+          const errorMessage = err?.message || 'Failed to generate GST invoice PDF';
+          await Invoice.updateOne(
+            {
+              _id: invoice._id,
+              businessId,
+              invoiceType: 'GST',
+              revisionNumber,
+            },
+            {
+              $set: {
+                'document.snapshot.status': 'FAILED',
+                'document.snapshot.errorMessage': errorMessage,
+                'document.pdf.status': 'FAILED',
+                'document.pdf.errorMessage': errorMessage,
+              },
+            }
+          ).catch(() => {});
+        }
+        throw err;
+      }
+    })();
+
+    inFlightGstDocumentJobs.set(jobKey, jobPromise);
+    try {
+      return await jobPromise;
+    } finally {
+      inFlightGstDocumentJobs.delete(jobKey);
+    }
+  }
+
+  public static async ensureGstInvoicePng(
+    businessId: string,
+    invoiceId: string
+  ): Promise<{ pngBuffer: Buffer; filename: string; pageCount?: number }> {
+    const invoice = await this.getGstInvoiceById(businessId, invoiceId);
+    const revisionNumber = invoice.revisionNumber || 1;
+    const isDraft = invoice.status === 'DRAFT';
+
+    const artifact = await this.ensureGstInvoicePdf(businessId, invoiceId, { forceRegenerate: true });
+    if ((artifact.pageCount || 1) > 1) {
+      throw new AppError(
+        'Multi-page GST invoices must be downloaded as complete PDF',
+        400,
+        'GST_MULTIPAGE_PNG_UNSUPPORTED'
+      );
+    }
+
+    let pngBuffer = artifact.pngBuffer;
+    if (!pngBuffer && !isDraft) {
+      pngBuffer =
+        (await readVerifiedLocalGstCache(
+          businessId,
+          invoice._id.toString(),
+          revisionNumber,
+          GST_TEMPLATE_VERSION,
+          null,
+          'png'
+        )) || undefined;
+    }
+    if (!pngBuffer) {
+      throw new AppError('GST invoice image preview is not available', 500, 'GST_PNG_NOT_AVAILABLE');
+    }
+
+    return {
+      pngBuffer,
+      filename: artifact.filename.replace(/\.pdf$/i, '.png'),
+      pageCount: artifact.pageCount,
+    };
+  }
+
+  public static async retryPdfGeneration(
+    businessId: string,
+    invoiceId: string,
+    actorId?: Types.ObjectId | string
+  ) {
+    const invoice = await this.getGstInvoiceById(businessId, invoiceId);
+    if (invoice.status === 'DRAFT') {
+      throw new AppError(
+        'Draft GST invoices do not persist official PDF documents. Finalize the invoice first.',
+        400,
+        'INVOICE_NOT_EDITABLE'
+      );
+    }
+
+    const artifact = await this.ensureGstInvoicePdf(businessId, invoiceId, { forceRegenerate: true });
+    const updatedInvoice = await this.getGstInvoiceById(businessId, invoiceId);
+
+    if (actorId) {
+      await AuditLog.create({
+        businessId,
+        actorId,
+        action: 'GST_PDF_REGENERATED',
+        entity: 'INVOICE',
+        entityId: updatedInvoice._id,
+        previousState: null,
+        newState: {
+          revisionNumber: artifact.revisionNumber,
+          templateVersion: artifact.templateVersion,
+          checksum: artifact.checksum,
+          pdfStatus: updatedInvoice.document?.pdf?.status || 'READY',
+        },
+        metadata: { invoiceNumber: updatedInvoice.invoiceNumber },
+        timestamp: new Date(),
+      }).catch(() => {});
+    }
+
+    return {
+      document: updatedInvoice.document,
+      pdf: updatedInvoice.document?.pdf,
+      snapshot: updatedInvoice.document?.snapshot,
+      revisionNumber: artifact.revisionNumber,
+      checksum: artifact.checksum,
+    };
+  }
+
+  public static async enableShareLink(
+    businessId: string,
+    invoiceId: string,
+    actorId?: Types.ObjectId | string,
+    expiresAtInput?: string | Date | null
+  ) {
+    const invoice = await this.getGstInvoiceById(businessId, invoiceId);
+    if (invoice.status === 'DRAFT') {
+      throw new AppError('Draft GST invoices cannot be shared publicly', 400, 'INVOICE_NOT_EDITABLE');
+    }
+
+    const rawToken = crypto.randomBytes(24).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+
+    let expiresAt: Date | null = null;
+    if (expiresAtInput) {
+      const parsed = new Date(expiresAtInput);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new AppError('Invalid share link expiry date', 400, 'VALIDATION_ERROR');
+      }
+      expiresAt = parsed;
+    }
+
+    const createdAt = new Date();
+    await Invoice.updateOne(
+      { _id: invoice._id, businessId, invoiceType: 'GST' },
+      {
+        $set: {
+          publicAccess: {
+            enabled: true,
+            tokenHash,
+            createdAt,
+            expiresAt,
+          },
+        },
+      }
+    );
+
+    if (actorId) {
+      await AuditLog.create({
+        businessId,
+        actorId,
+        action: 'GST_SHARE_LINK_ENABLED',
+        entity: 'INVOICE',
+        entityId: invoice._id,
+        previousState: { enabled: Boolean(invoice.publicAccess?.enabled) },
+        newState: { enabled: true, expiresAt },
+        metadata: { invoiceNumber: invoice.invoiceNumber },
+        timestamp: new Date(),
+      }).catch(() => {});
+    }
+
+    const shareUrl = `${env.FRONTEND_URL}/share/${rawToken}`;
+    return {
+      shareUrl,
+      token: rawToken,
+      expiresAt,
+      createdAt,
+    };
+  }
+
+  public static async disableShareLink(
+    businessId: string,
+    invoiceId: string,
+    actorId?: Types.ObjectId | string
+  ) {
+    const invoice = await this.getGstInvoiceById(businessId, invoiceId);
+
+    await Invoice.updateOne(
+      { _id: invoice._id, businessId, invoiceType: 'GST' },
+      {
+        $set: {
+          publicAccess: {
+            enabled: false,
+            tokenHash: null,
+            createdAt: null,
+            expiresAt: null,
+          },
+        },
+      }
+    );
+
+    if (actorId) {
+      await AuditLog.create({
+        businessId,
+        actorId,
+        action: 'GST_SHARE_LINK_DISABLED',
+        entity: 'INVOICE',
+        entityId: invoice._id,
+        previousState: { enabled: Boolean(invoice.publicAccess?.enabled) },
+        newState: { enabled: false },
+        metadata: { invoiceNumber: invoice.invoiceNumber },
+        timestamp: new Date(),
+      }).catch(() => {});
+    }
+
+    return {
+      message: 'Public share link disabled',
+    };
+  }
+
+  public static async resolvePublicGstInvoiceByToken(token: string): Promise<IInvoice> {
+    if (!token || !token.trim()) {
+      throw new AppError('Token is required', 400, 'VALIDATION_ERROR');
+    }
+
+    const tokenHash = crypto.createHash('sha256').update(token.trim()).digest('hex');
+    const invoice = await Invoice.findOne({
+      invoiceType: 'GST',
+      'publicAccess.tokenHash': tokenHash,
+      'publicAccess.enabled': true,
+    });
+
+    if (!invoice) {
+      throw new AppError('Public invoice not found or link disabled', 404, 'PUBLIC_INVOICE_NOT_FOUND');
+    }
+
+    if (invoice.publicAccess?.expiresAt && new Date() > new Date(invoice.publicAccess.expiresAt)) {
+      throw new AppError('This bill link has expired', 400, 'PUBLIC_LINK_EXPIRED');
+    }
+
+    if (invoice.status === 'DRAFT') {
+      throw new AppError('Draft invoices cannot be accessed publicly', 400, 'INVOICE_NOT_EDITABLE');
+    }
+
+    return invoice;
+  }
+
+  public static async getPublicGstInvoiceData(token: string) {
+    const invoice = await this.resolvePublicGstInvoiceByToken(token);
+    const preview = this.buildGstPreviewDto(invoice);
+
+    return {
+      invoice: {
+        id: invoice._id.toString(),
+        invoiceType: 'GST' as const,
+        invoiceNumber: invoice.invoiceNumber,
+        invoiceDate: invoice.invoiceDate,
+        dueDate: invoice.dueDate ?? null,
+        financialYear: invoice.financialYear ?? null,
+        status: invoice.status,
+        supplyType: invoice.supplyType || 'INTRA_STATE',
+        placeOfSupply: preview.invoice.placeOfSupply,
+        business: preview.business,
+        customer: preview.customer,
+        bankDetails: preview.bankDetails,
+        items: preview.items,
+        gstSummary: preview.gstSummary,
+        totals: preview.totals,
+        amountInWords: preview.invoice.amountInWords,
+        totalTaxInWords: preview.invoice.totalTaxInWords,
+        paymentTerms: preview.invoice.paymentTerms,
+        termsAndConditions: preview.invoice.termsAndConditions,
+        notes: preview.invoice.notes,
+        assets: preview.assets,
+        paymentSummary: preview.paymentSummary,
+        pdfUrl: `/api/public/invoices/${encodeURIComponent(token)}/pdf`,
+        snapshotUrl: `/api/public/invoices/${encodeURIComponent(token)}/png`,
+        currency: invoice.currency || 'INR',
+        preview,
+      },
+    };
+  }
+
+  public static async downloadPublicGstPdf(token: string): Promise<GeneratedGstDocumentArtifact> {
+    const invoice = await this.resolvePublicGstInvoiceByToken(token);
+    return this.ensureGstInvoicePdf(invoice.businessId.toString(), invoice._id.toString());
+  }
+
+  public static async downloadPublicGstPng(token: string) {
+    const invoice = await this.resolvePublicGstInvoiceByToken(token);
+    return this.ensureGstInvoicePng(invoice.businessId.toString(), invoice._id.toString());
   }
 }

@@ -45,10 +45,18 @@ import {
 import GstPaymentHistory from '../../components/GstPaymentHistory';
 import GstRecordPaymentModal from '../../components/GstRecordPaymentModal';
 import GstRevisionHistory from '../../components/GstRevisionHistory';
+import GstShareModal from '../../components/GstShareModal';
+import {
+  downloadBlobAsFile,
+  printPdfBlob,
+} from '../../../../../lib/utils/gstDocumentActions';
 
 interface LoadedDetailState {
   key: string;
   invoice: GstInvoice | null;
+  provisionalNextNumber: string | null;
+  draftWorkspaceBank: GstInvoice['bankAccountSnapshot'];
+  draftWorkspaceAssets: GstInvoice['assetSnapshot'] | null;
   payments: GstPaymentRecord[];
   paymentSummary: {
     paidAmountMinor: number;
@@ -71,6 +79,9 @@ function GstInvoiceDetailContent() {
   const [detailState, setDetailState] = useState<LoadedDetailState>({
     key: '',
     invoice: null,
+    provisionalNextNumber: null,
+    draftWorkspaceBank: null,
+    draftWorkspaceAssets: null,
     payments: [],
     paymentSummary: null,
     revisions: [],
@@ -89,11 +100,20 @@ function GstInvoiceDetailContent() {
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [printingPdf, setPrintingPdf] = useState(false);
+  const [retryingPdf, setRetryingPdf] = useState(false);
 
   const requestSeqRef = useRef(0);
   const handledActionParamRef = useRef<string | null>(null);
-  const expectedKey = `${activeBusinessId || ''}:${invoiceId}:${reloadTick}`;
-  const isLoading = Boolean(invoiceId && activeBusinessId && detailState.key !== expectedKey);
+  const workspaceScopePrefix = `${activeBusinessId || ''}:${invoiceId}:`;
+  const hasScopeLoaded = Boolean(
+    invoiceId && activeBusinessId && detailState.key.startsWith(workspaceScopePrefix)
+  );
+  const expectedKey = `${workspaceScopePrefix}${reloadTick}`;
+  const isLoading = Boolean(invoiceId && activeBusinessId && !hasScopeLoaded);
 
   const activeBusiness = useMemo(
     () => businesses.find((b) => b.id === activeBusinessId) || null,
@@ -124,7 +144,7 @@ function GstInvoiceDetailContent() {
         let revisionsList: GstInvoiceRevision[] = [];
         let revErr: string | null = null;
 
-        const [payRes, revRes] = await Promise.allSettled([
+        const [payRes, revRes, wsCtxRes] = await Promise.allSettled([
           inv.status !== 'DRAFT'
             ? apiClient.getGstInvoicePayments(invoiceId, {
                 businessId: activeBusinessId,
@@ -135,9 +155,28 @@ function GstInvoiceDetailContent() {
             businessId: activeBusinessId,
             signal: controller.signal,
           }),
+          inv.status === 'DRAFT'
+            ? apiClient.getGstWorkspaceContext({
+                businessId: activeBusinessId,
+                signal: controller.signal,
+              })
+            : Promise.resolve(null),
         ]);
 
         if (controller.signal.aborted || seq !== requestSeqRef.current) return;
+
+        let provisionalNextNumber: string | null = null;
+        let draftWorkspaceBank: GstInvoice['bankAccountSnapshot'] = null;
+        let draftWorkspaceAssets: GstInvoice['assetSnapshot'] | null = null;
+        if (wsCtxRes.status === 'fulfilled' && wsCtxRes.value) {
+          provisionalNextNumber = wsCtxRes.value.nextNumber || null;
+          draftWorkspaceBank = wsCtxRes.value.bankDetails || null;
+          draftWorkspaceAssets = {
+            logo: wsCtxRes.value.assets?.logo || null,
+            stamp: wsCtxRes.value.assets?.stamp || null,
+            signature: wsCtxRes.value.assets?.signature || null,
+          };
+        }
 
         if (payRes.status === 'fulfilled' && payRes.value) {
           paymentsList = payRes.value.payments || [];
@@ -155,6 +194,9 @@ function GstInvoiceDetailContent() {
         setDetailState({
           key: keySnapshot,
           invoice: inv,
+          provisionalNextNumber,
+          draftWorkspaceBank,
+          draftWorkspaceAssets,
           payments: paymentsList,
           paymentSummary: paymentSum,
           revisions: revisionsList,
@@ -172,6 +214,9 @@ function GstInvoiceDetailContent() {
         setDetailState({
           key: keySnapshot,
           invoice: null,
+          provisionalNextNumber: null,
+          draftWorkspaceBank: null,
+          draftWorkspaceAssets: null,
           payments: [],
           paymentSummary: null,
           revisions: [],
@@ -204,6 +249,8 @@ function GstInvoiceDetailContent() {
     const t = setTimeout(() => {
       if (actionParam === 'payment' && inv.status === 'FINALIZED') {
         setPaymentModalOpen(true);
+      } else if (actionParam === 'share' && inv.status !== 'DRAFT') {
+        setShareModalOpen(true);
       } else if (actionParam === 'revisions') {
         const el = document.getElementById('revisions');
         if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -213,8 +260,8 @@ function GstInvoiceDetailContent() {
     return () => clearTimeout(t);
   }, [detailState.invoice, detailState.key, expectedKey, actionParam]);
 
-  const invoice = detailState.key === expectedKey ? detailState.invoice : null;
-  const effectiveError = detailState.key === expectedKey ? detailState.error : null;
+  const invoice = hasScopeLoaded ? detailState.invoice : null;
+  const effectiveError = hasScopeLoaded ? detailState.error : null;
 
   const grandTotalMinor = invoice?.totals?.grandTotalMinor ?? 0;
   const paidAmountMinor =
@@ -238,9 +285,15 @@ function GstInvoiceDetailContent() {
 
   const previewData: GstStructuredPreviewData | null = useMemo(() => {
     if (!invoice) return null;
+    const isDraftDoc = invoice.status === 'DRAFT';
     return {
       status: invoice.status,
-      invoiceNumber: invoice.invoiceNumber || null,
+      invoiceNumber:
+        invoice.invoiceNumber ||
+        (isDraftDoc
+          ? invoice.gstMetadata?.preferredInvoiceNumber || detailState.provisionalNextNumber
+          : null) ||
+        null,
       invoiceDate: invoice.invoiceDate,
       dueDate: invoice.dueDate || null,
       paymentTerms: invoice.paymentTerms || null,
@@ -250,16 +303,29 @@ function GstInvoiceDetailContent() {
         name: activeBusiness?.name || 'Business',
       },
       customer: invoice.customerSnapshot || { name: 'Customer Pending' },
-      bankDetails: invoice.bankAccountSnapshot || null,
-      assets: invoice.assetSnapshot || {},
+      bankDetails:
+        isDraftDoc && !invoice.selectedBankAccountId
+          ? detailState.draftWorkspaceBank || invoice.bankAccountSnapshot || null
+          : invoice.bankAccountSnapshot || null,
+      assets:
+        isDraftDoc && detailState.draftWorkspaceAssets
+          ? detailState.draftWorkspaceAssets
+          : invoice.assetSnapshot || {},
       items: invoice.items || [],
       totals: invoice.totals || null,
       amountInWords: invoice.amountInWords || '',
       totalTaxInWords: invoice.gstMetadata?.totalTaxInWords || null,
       termsAndConditions: invoice.termsAndConditions || [],
       notes: invoice.notes || null,
+      cancellationReason: invoice.cancellationReason || null,
     };
-  }, [invoice, activeBusiness]);
+  }, [
+    invoice,
+    activeBusiness,
+    detailState.provisionalNextNumber,
+    detailState.draftWorkspaceBank,
+    detailState.draftWorkspaceAssets,
+  ]);
 
   const handleConfirmCancel = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -298,6 +364,75 @@ function GstInvoiceDetailContent() {
     } catch (err: unknown) {
       setDeleteError(err instanceof Error && err.message ? err.message : 'Failed to delete draft.');
       setDeleting(false);
+    }
+  };
+
+  const handleDownloadPdf = async () => {
+    if (!invoice || !activeBusinessId) return;
+    setDownloadingPdf(true);
+    setActionError(null);
+    try {
+      const { blob, filename } = await apiClient.downloadGstPdfBlob(
+        invoice._id || invoice.id || invoiceId,
+        { businessId: activeBusinessId, disposition: 'attachment' }
+      );
+      downloadBlobAsFile(blob, filename);
+      if (invoice.status !== 'DRAFT') {
+        refreshData();
+      }
+    } catch (err: unknown) {
+      setActionError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Failed to download GST invoice PDF.'
+      );
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
+  const handlePrintPdf = async () => {
+    if (!invoice || !activeBusinessId) return;
+    setPrintingPdf(true);
+    setActionError(null);
+    try {
+      const { blob } = await apiClient.downloadGstPdfBlob(
+        invoice._id || invoice.id || invoiceId,
+        { businessId: activeBusinessId, disposition: 'inline' }
+      );
+      await printPdfBlob(blob);
+      if (invoice.status !== 'DRAFT') {
+        refreshData();
+      }
+    } catch (err: unknown) {
+      setActionError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Failed to load printable GST invoice PDF.'
+      );
+    } finally {
+      setPrintingPdf(false);
+    }
+  };
+
+  const handleRetryPdf = async () => {
+    if (!invoice || !activeBusinessId || invoice.status === 'DRAFT') return;
+    setRetryingPdf(true);
+    setActionError(null);
+    try {
+      await apiClient.retryGstPdf(invoice._id || invoice.id || invoiceId, {
+        businessId: activeBusinessId,
+      });
+      setActionSuccess('Official GST PDF regenerated successfully.');
+      refreshData();
+    } catch (err: unknown) {
+      setActionError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Failed to regenerate GST invoice PDF.'
+      );
+    } finally {
+      setRetryingPdf(false);
     }
   };
 
@@ -479,7 +614,7 @@ function GstInvoiceDetailContent() {
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border-app bg-surface-app hover:bg-surface-2-app text-xs font-semibold text-text-secondary transition"
           >
             <Eye className="w-3.5 h-3.5" />
-            Structured Preview
+            {isDraft ? 'Draft Preview' : 'PDF Preview'}
           </Link>
 
           <a
@@ -490,43 +625,110 @@ function GstInvoiceDetailContent() {
             Revisions ({detailState.revisions.length})
           </a>
 
-          {/* Phase 6 Disabled Actions */}
           <button
             type="button"
-            disabled
-            title="PDF download unlocks in Phase 6"
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border-app bg-surface-2-app/60 text-xs font-semibold text-text-disabled cursor-not-allowed"
+            onClick={handleDownloadPdf}
+            disabled={downloadingPdf || printingPdf}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border-app bg-surface-app hover:bg-surface-2-app text-xs font-semibold text-text-primary disabled:opacity-50 cursor-pointer transition"
           >
-            <Download className="w-3.5 h-3.5" />
-            PDF <span className="text-[10px] opacity-80">(Phase 6)</span>
+            {downloadingPdf ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            {isDraft ? 'Draft PDF' : 'Download PDF'}
           </button>
 
           {!isDraft && (
             <>
               <button
                 type="button"
-                disabled
-                title="Invoice sharing unlocks in Phase 6"
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border-app bg-surface-2-app/60 text-xs font-semibold text-text-disabled cursor-not-allowed"
+                onClick={handlePrintPdf}
+                disabled={printingPdf || downloadingPdf}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border-app bg-surface-app hover:bg-surface-2-app text-xs font-semibold text-text-primary disabled:opacity-50 cursor-pointer transition"
               >
-                <Share2 className="w-3.5 h-3.5" />
-                Share <span className="text-[10px] opacity-80">(Phase 6)</span>
+                {printingPdf ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Printer className="w-3.5 h-3.5" />
+                )}
+                Print
               </button>
-              <button
-                type="button"
-                disabled
-                title="Print template unlocks in Phase 6"
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border-app bg-surface-2-app/60 text-xs font-semibold text-text-disabled cursor-not-allowed"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                Print <span className="text-[10px] opacity-80">(Phase 6)</span>
-              </button>
+
+              {isFinalized && (
+                <button
+                  type="button"
+                  onClick={() => setShareModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-primary-500/30 bg-primary-soft/60 hover:bg-primary-soft text-xs font-semibold text-primary-800 cursor-pointer transition"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  {invoice.publicAccess?.enabled ? 'Shared' : 'Share'}
+                </button>
+              )}
             </>
           )}
         </div>
       </div>
 
       {/* Feedback & Status Banners */}
+      {actionError && (
+        <div
+          role="alert"
+          className="p-3.5 bg-danger-soft border border-danger-app/25 rounded-xl flex items-center justify-between gap-2 text-xs text-danger-app font-semibold"
+        >
+          <span className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            {actionError}
+          </span>
+          <div className="flex items-center gap-2">
+            {!isDraft && (
+              <button
+                type="button"
+                onClick={handleRetryPdf}
+                disabled={retryingPdf}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-danger-app text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${retryingPdf ? 'animate-spin' : ''}`} />
+                Retry PDF
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="p-1 hover:opacity-75 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!isDraft && invoice.document?.pdf?.status === 'FAILED' && (
+        <div
+          role="alert"
+          className="p-3.5 bg-danger-soft border border-danger-app/25 rounded-xl flex items-center justify-between gap-3 text-xs text-danger-app"
+        >
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">PDF Generation Attention Needed</p>
+              <p className="mt-0.5">
+                {invoice.document.pdf.errorMessage ||
+                  'Last PDF generation failed. Verify your active signature or stamp asset and retry.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleRetryPdf}
+            disabled={retryingPdf}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-danger-app text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${retryingPdf ? 'animate-spin' : ''}`} />
+            {retryingPdf ? 'Retrying...' : 'Retry PDF Generation'}
+          </button>
+        </div>
+      )}
       {actionSuccess && (
         <div
           role="status"
@@ -623,8 +825,13 @@ function GstInvoiceDetailContent() {
         </div>
       </div>
 
-      {/* Structured Invoice Preview */}
-      {previewData && <GstInvoicePreview data={previewData} />}
+      {/* Structured Invoice A4 Preview */}
+      {previewData && (
+        <GstInvoicePreview
+          data={previewData}
+          title="A4 Invoice Preview"
+        />
+      )}
 
       {/* Payments Section */}
       <GstPaymentHistory
@@ -808,6 +1015,16 @@ function GstInvoiceDetailContent() {
             </div>
           </div>
         </div>
+      )}
+      {/* Share Invoice Modal */}
+      {shareModalOpen && activeBusinessId && (
+        <GstShareModal
+          invoice={invoice}
+          businessId={activeBusinessId}
+          open={shareModalOpen}
+          onClose={() => setShareModalOpen(false)}
+          onShareUpdated={() => refreshData()}
+        />
       )}
     </div>
   );

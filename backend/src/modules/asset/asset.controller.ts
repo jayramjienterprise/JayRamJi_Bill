@@ -131,6 +131,9 @@ export async function uploadAsset(req: Request, res: Response, next: NextFunctio
       height,
       version,
       active: true,
+      includesSignature:
+        type === 'STAMP' &&
+        (req.body?.includesSignature === true || req.body?.includesSignature === 'true'),
     });
 
     res.status(201).json({
@@ -232,6 +235,42 @@ export async function deactivateAsset(req: Request, res: Response, next: NextFun
       success: true,
       data: {
         asset,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Marks or unmarks a STAMP asset as a combined authorized signature + stamp asset
+ */
+export async function updateAssetSignatureMode(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { assetId } = req.params;
+
+    if (!assetId || assetId === 'undefined' || !Types.ObjectId.isValid(assetId)) {
+      return next(new AppError('Invalid asset ID format', 400, 'BAD_REQUEST'));
+    }
+
+    const existing = await Asset.findOne({ _id: assetId, businessId: req.businessId });
+    if (!existing) {
+      return next(new AppError('Asset record not found', 404, 'NOT_FOUND'));
+    }
+    if (existing.type !== 'STAMP') {
+      return next(
+        new AppError('Only STAMP assets can be configured as combined signature-and-stamp images', 400, 'BAD_REQUEST')
+      );
+    }
+
+    const includesSignature = req.body?.includesSignature === true || req.body?.includesSignature === 'true';
+    existing.includesSignature = includesSignature;
+    await existing.save();
+
+    res.status(200).json({
+      success: true,
+      data: {
+        asset: existing,
       },
     });
   } catch (error) {

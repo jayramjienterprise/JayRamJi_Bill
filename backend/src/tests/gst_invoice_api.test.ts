@@ -2,10 +2,41 @@ import mongoose from 'mongoose';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 
+const VALID_1PX_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
 jest.mock('../services/DocumentGenerationService', () => ({
   DocumentGenerationService: {
     generateDocuments: jest.fn().mockResolvedValue({ snapshot: {}, pdf: {} }),
     generateBuffers: jest.fn().mockResolvedValue({ pngBuffer: Buffer.from('mock'), pdfBuffer: Buffer.from('mock') }),
+    generateGstBuffers: jest.fn().mockResolvedValue({
+      pngBuffer: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64'
+      ),
+      pdfBuffer: Buffer.from('%PDF-1.4\n%MockGstPdf\n%%EOF\n'),
+      checksum: 'mock_gst_checksum',
+      pageCount: 1,
+    }),
+    generateGstDocuments: jest.fn().mockResolvedValue({
+      pngBuffer: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64'
+      ),
+      pdfBuffer: Buffer.from('%PDF-1.4\n%MockGstPdf\n%%EOF\n'),
+      checksum: 'mock_gst_checksum',
+      pageCount: 1,
+      snapshot: {
+        publicId: 'businesses/test/gst_invoices/test/rev_1_preview',
+        secureUrl: 'https://res.cloudinary.com/test/image/upload/v1/rev_1_preview.png',
+        width: 794,
+        height: 1123,
+      },
+      pdf: {
+        storageKey: 'businesses/test/gst_invoices/test/rev_1.pdf',
+        secureUrl: 'https://res.cloudinary.com/test/raw/upload/v1/rev_1.pdf',
+      },
+    }),
   },
 }));
 
@@ -23,6 +54,7 @@ import { Payment } from '../database/models/Payment';
 import { PaymentAccount } from '../database/models/PaymentAccount';
 import { Product } from '../database/models/Product';
 import { User } from '../database/models/User';
+import { DocumentGenerationService } from '../services/DocumentGenerationService';
 import { GstNumberingService } from '../services/GstNumberingService';
 
 const TEST_MONGO_URI = 'mongodb://127.0.0.1:27017/jayramji_bill_gst_api_test';
@@ -42,6 +74,34 @@ describe('Phase 3 — GST Invoice API, Preview DTO & Filtering', () => {
       await mongoose.disconnect();
     }
     await mongoose.connect(TEST_MONGO_URI);
+    (DocumentGenerationService.generateDocuments as jest.Mock).mockResolvedValue({ snapshot: {}, pdf: {} });
+    (DocumentGenerationService.generateBuffers as jest.Mock).mockResolvedValue({
+      pngBuffer: Buffer.from('mock'),
+      pdfBuffer: Buffer.from('mock'),
+    });
+    (DocumentGenerationService.generateGstBuffers as jest.Mock).mockResolvedValue({
+      pngBuffer: Buffer.from(VALID_1PX_PNG_BASE64, 'base64'),
+      pdfBuffer: Buffer.from('%PDF-1.4\n%MockGstPdf\n%%EOF\n'),
+      checksum: 'mock_gst_checksum',
+      pageCount: 1,
+    });
+    (DocumentGenerationService.generateGstDocuments as jest.Mock).mockResolvedValue({
+      pngBuffer: Buffer.from(VALID_1PX_PNG_BASE64, 'base64'),
+      pdfBuffer: Buffer.from('%PDF-1.4\n%MockGstPdf\n%%EOF\n'),
+      checksum: 'mock_gst_checksum',
+      pageCount: 1,
+      snapshot: {
+        publicId: 'businesses/test/gst_invoices/test/rev_1_preview',
+        secureUrl: 'https://res.cloudinary.com/test/image/upload/v1/rev_1_preview.png',
+        width: 794,
+        height: 1123,
+      },
+      pdf: {
+        storageKey: 'businesses/test/gst_invoices/test/rev_1.pdf',
+        secureUrl: 'https://res.cloudinary.com/test/raw/upload/v1/rev_1.pdf',
+      },
+    });
+
     await Promise.all([
       Invoice.syncIndexes(),
       InvoiceRevision.syncIndexes(),
@@ -59,6 +119,34 @@ describe('Phase 3 — GST Invoice API, Preview DTO & Filtering', () => {
   });
 
   beforeEach(async () => {
+    (DocumentGenerationService.generateDocuments as jest.Mock).mockResolvedValue({ snapshot: {}, pdf: {} });
+    (DocumentGenerationService.generateBuffers as jest.Mock).mockResolvedValue({
+      pngBuffer: Buffer.from('mock'),
+      pdfBuffer: Buffer.from('mock'),
+    });
+    (DocumentGenerationService.generateGstBuffers as jest.Mock).mockResolvedValue({
+      pngBuffer: Buffer.from(VALID_1PX_PNG_BASE64, 'base64'),
+      pdfBuffer: Buffer.from('%PDF-1.4\n%MockGstPdf\n%%EOF\n'),
+      checksum: 'mock_gst_checksum',
+      pageCount: 1,
+    });
+    (DocumentGenerationService.generateGstDocuments as jest.Mock).mockResolvedValue({
+      pngBuffer: Buffer.from(VALID_1PX_PNG_BASE64, 'base64'),
+      pdfBuffer: Buffer.from('%PDF-1.4\n%MockGstPdf\n%%EOF\n'),
+      checksum: 'mock_gst_checksum',
+      pageCount: 1,
+      snapshot: {
+        publicId: 'businesses/test/gst_invoices/test/rev_1_preview',
+        secureUrl: 'https://res.cloudinary.com/test/image/upload/v1/rev_1_preview.png',
+        width: 794,
+        height: 1123,
+      },
+      pdf: {
+        storageKey: 'businesses/test/gst_invoices/test/rev_1.pdf',
+        secureUrl: 'https://res.cloudinary.com/test/raw/upload/v1/rev_1.pdf',
+      },
+    });
+
     await Promise.all([
       User.deleteMany({}),
       Business.deleteMany({}),
@@ -315,8 +403,8 @@ describe('Phase 3 — GST Invoice API, Preview DTO & Filtering', () => {
       .set('x-business-id', business._id.toString());
 
     expect(next1.status).toBe(200);
-    expect(next1.body.data.nextNumber).toBe('JRE-GST-000003');
-    expect(next2.body.data.nextNumber).toBe('JRE-GST-000003');
+    expect(next1.body.data.nextNumber).toBe('JRE-GST-0003');
+    expect(next2.body.data.nextNumber).toBe('JRE-GST-0003');
 
     const createRes = await request(app)
       .post('/api/gst-invoices')
@@ -354,7 +442,7 @@ describe('Phase 3 — GST Invoice API, Preview DTO & Filtering', () => {
 
     expect(listRes.status).toBe(200);
     expect(listRes.body.data.invoices).toHaveLength(1);
-    expect(listRes.body.data.invoices[0].invoiceNumber).toBe('JRE-GST-000003');
+    expect(listRes.body.data.invoices[0].invoiceNumber).toBe('JRE-GST-0003');
 
     const phoneSearchRes = await request(app)
       .get('/api/gst-invoices?search=9876501234')
@@ -370,20 +458,34 @@ describe('Phase 3 — GST Invoice API, Preview DTO & Filtering', () => {
 
     expect(previewRes.status).toBe(200);
     const preview = previewRes.body.data.preview;
-    expect(preview.invoice.invoiceNumber).toBe('JRE-GST-000003');
+    expect(preview.invoice.invoiceNumber).toBe('JRE-GST-0003');
     expect(preview.totals.cgstTotalMinor).toBe(40500);
     expect(preview.totals.sgstTotalMinor).toBe(40500);
     expect(preview.totals.grandTotalMinor).toBe(531000);
     expect(preview.bankDetails.ifsc).toBe('SBIN0001234');
     expect(preview.assets.signature.secureUrl).toBe('https://res.cloudinary.com/test/image/upload/sig_1.png');
-    expect(preview.renderContract.pdfAvailable).toBe(false);
+    expect(preview.renderContract.pdfAvailable).toBe(true);
 
-    const downloadRes = await request(app)
+    // Downloading with an unreachable mock signature URL must fail explicitly rather than falling back to unsigned PDF
+    const downloadFailRes = await request(app)
       .get(`/api/gst-invoices/${gstId}/download`)
       .set('Authorization', `Bearer ${token}`)
       .set('x-business-id', business._id.toString());
-    expect(downloadRes.status).toBe(501);
-    expect(downloadRes.body.error.code).toBe('GST_PDF_NOT_AVAILABLE');
+    expect(downloadFailRes.status).toBe(502);
+    expect(downloadFailRes.body.error.code).toBe('ASSET_FETCH_FAILED');
+
+    // Once valid embedded signature data URI is snapshotted, download succeeds with sanitized filename
+    await Invoice.updateOne(
+      { _id: gstId },
+      { $set: { 'assetSnapshot.signature.secureUrl': `data:image/png;base64,${VALID_1PX_PNG_BASE64}` } }
+    );
+    const downloadOkRes = await request(app)
+      .get(`/api/gst-invoices/${gstId}/download`)
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString());
+    expect(downloadOkRes.status).toBe(200);
+    expect(downloadOkRes.headers['content-type']).toContain('application/pdf');
+    expect(downloadOkRes.headers['content-disposition']).toContain('JRE-GST-0003.pdf');
   });
 
   it('supports Customer address.stateCode, invoice-only customerSnapshot overrides without mutating Customer master, and IST YYYY-MM-DD date filters', async () => {

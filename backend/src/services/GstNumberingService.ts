@@ -6,13 +6,13 @@ import { AppError } from '../middleware/errorHandler';
 
 export const GST_SEQUENCE_KEY = 'GST_INVOICE';
 export const NORMAL_SEQUENCE_KEY = 'INVOICE';
-export const GST_NUMBER_PAD_LENGTH = 6;
+export const GST_NUMBER_PAD_LENGTH = 4;
 export const DEFAULT_MANUAL_GST_PAD_LENGTH = 4;
 export const MIN_GST_PAD_LENGTH = 4;
-export const MAX_GST_PAD_LENGTH = 6;
-export const GST_MAX_SEQUENCE_NUMBER = 999999;
+export const MAX_GST_PAD_LENGTH = 4;
+export const GST_MAX_SEQUENCE_NUMBER = 9999;
 export const MAX_GST_INVOICE_NUMBER_LENGTH = 16;
-export const MAX_GST_PREFIX_LENGTH = MAX_GST_INVOICE_NUMBER_LENGTH - 1 - GST_NUMBER_PAD_LENGTH; // 9 chars
+export const MAX_GST_PREFIX_LENGTH = 9; // Supports 1..9 char prefix + "-" + 4 digits (<= 14 <= 16)
 export const DEFAULT_GENERIC_GST_PREFIX = 'GST';
 
 function escapeRegExp(value: string): string {
@@ -80,8 +80,8 @@ export class GstNumberingService {
   }
 
   public static resolveDefaultPadLength(
-    business: Pick<IBusiness, 'invoiceSettings'>,
-    resolvedPrefix: string,
+    _business: Pick<IBusiness, 'invoiceSettings'>,
+    _resolvedPrefix: string,
     explicitPadLength?: number
   ): number {
     if (explicitPadLength !== undefined && explicitPadLength !== null) {
@@ -91,27 +91,12 @@ export class GstNumberingService {
         explicitPadLength > MAX_GST_PAD_LENGTH
       ) {
         throw new AppError(
-          `GST sequence padding must be between ${MIN_GST_PAD_LENGTH} and ${MAX_GST_PAD_LENGTH} digits`,
+          `GST sequence padding must be ${GST_NUMBER_PAD_LENGTH} digits`,
           400,
           'INVALID_GST_PAD_LENGTH'
         );
       }
       return explicitPadLength;
-    }
-
-    const configuredPad = business.invoiceSettings?.gstNumberPadding;
-    if (
-      typeof configuredPad === 'number' &&
-      configuredPad >= MIN_GST_PAD_LENGTH &&
-      configuredPad <= MAX_GST_PAD_LENGTH &&
-      (configuredPad !== GST_NUMBER_PAD_LENGTH || !/\s\d{4}$/.test(resolvedPrefix))
-    ) {
-      return configuredPad;
-    }
-
-    // Series such as "JRE 2627" naturally use 4-digit suffixes (e.g., JRE 2627-0003)
-    if (resolvedPrefix.includes(' ') || /\s\d{4}$/.test(resolvedPrefix)) {
-      return DEFAULT_MANUAL_GST_PAD_LENGTH;
     }
 
     return GST_NUMBER_PAD_LENGTH;
@@ -507,7 +492,7 @@ export class GstNumberingService {
     const effectivePadLength = this.resolveDefaultPadLength(
       business,
       effectivePrefix,
-      explicitPadLength ?? seq?.padLength
+      explicitPadLength
     );
 
     const maxExisting = await this.getMaxExistingGstNumber(businessId, session, effectivePrefix);
@@ -593,7 +578,7 @@ export class GstNumberingService {
       const effectivePad = this.resolveDefaultPadLength(
         business,
         effectivePrefix,
-        explicitPadLength ?? incremented.padLength
+        explicitPadLength
       );
       const candidateNumber = this.formatInvoiceNumber(effectivePrefix, allocatedNum, effectivePad);
 

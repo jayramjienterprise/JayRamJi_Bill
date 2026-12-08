@@ -11,6 +11,32 @@ export async function getNextGstInvoiceNumber(req: Request, res: Response, next:
   }
 }
 
+export async function checkGstInvoiceNumber(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { invoiceNumber, excludeInvoiceId } = req.query as {
+      invoiceNumber?: string;
+      excludeInvoiceId?: string;
+    };
+    const data = await GstInvoiceService.checkNumberAvailability(
+      req.businessId!,
+      invoiceNumber || '',
+      excludeInvoiceId
+    );
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getGstWorkspaceContext(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const data = await GstInvoiceService.getWorkspaceContext(req.businessId!);
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function calculateGstPreview(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const data = await GstInvoiceService.calculatePreview(req.businessId!, req.body);
@@ -267,12 +293,82 @@ export async function uploadGstPaymentProof(req: Request, res: Response, next: N
   }
 }
 
-export function gstDocumentNotImplemented(_req: Request, _res: Response, next: NextFunction): void {
-  next(
-    new AppError(
-      'GST invoice PDF download and public sharing are scheduled for Phase 6 and are not enabled yet',
-      501,
-      'GST_PDF_NOT_AVAILABLE'
-    )
-  );
+export async function downloadGstInvoiceFile(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const format = req.query.format === 'png' ? 'png' : 'pdf';
+    const disposition = req.query.disposition === 'inline' ? 'inline' : 'attachment';
+
+    if (format === 'png') {
+      const { pngBuffer, filename } = await GstInvoiceService.ensureGstInvoicePng(
+        req.businessId!,
+        req.params.id
+      );
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Content-Disposition', `${disposition}; filename="${filename}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(pngBuffer);
+      return;
+    }
+
+    const artifact = await GstInvoiceService.ensureGstInvoicePdf(req.businessId!, req.params.id);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `${disposition}; filename="${artifact.filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Gst-Template-Version', artifact.templateVersion);
+    res.setHeader('X-Gst-Revision-Number', String(artifact.revisionNumber));
+    res.status(200).send(artifact.pdfBuffer);
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function retryGstPdfGeneration(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const data = await GstInvoiceService.retryPdfGeneration(
+      req.businessId!,
+      req.params.id,
+      req.user?._id
+    );
+    res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function enableGstShareLink(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const data = await GstInvoiceService.enableShareLink(
+      req.businessId!,
+      req.params.id,
+      req.user?._id,
+      req.body?.expiresAt ?? null
+    );
+    res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function disableGstShareLink(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const data = await GstInvoiceService.disableShareLink(
+      req.businessId!,
+      req.params.id,
+      req.user?._id
+    );
+    res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (err) {
+    next(err);
+  }
 }

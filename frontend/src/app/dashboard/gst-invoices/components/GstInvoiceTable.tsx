@@ -15,6 +15,9 @@ interface GstInvoiceTableProps {
   invoices: GstInvoice[];
   onDeleteDraft?: (invoice: GstInvoice) => void;
   onCancelInvoice?: (invoice: GstInvoice) => void;
+  onDownloadPdf?: (invoice: GstInvoice) => void;
+  onShareInvoice?: (invoice: GstInvoice) => void;
+  onPrintInvoice?: (invoice: GstInvoice) => void;
 }
 
 function getCustomerDisplay(inv: GstInvoice) {
@@ -64,6 +67,9 @@ export default function GstInvoiceTable({
   invoices,
   onDeleteDraft,
   onCancelInvoice,
+  onDownloadPdf,
+  onShareInvoice,
+  onPrintInvoice,
 }: GstInvoiceTableProps) {
   return (
     <>
@@ -186,6 +192,9 @@ export default function GstInvoiceTable({
                       invoice={inv}
                       onDeleteDraft={onDeleteDraft}
                       onCancelInvoice={onCancelInvoice}
+                      onDownloadPdf={onDownloadPdf}
+                      onShareInvoice={onShareInvoice}
+                      onPrintInvoice={onPrintInvoice}
                     />
                   </td>
                 </tr>
@@ -227,6 +236,9 @@ export default function GstInvoiceTable({
                     invoice={inv}
                     onDeleteDraft={onDeleteDraft}
                     onCancelInvoice={onCancelInvoice}
+                    onDownloadPdf={onDownloadPdf}
+                    onShareInvoice={onShareInvoice}
+                    onPrintInvoice={onPrintInvoice}
                   />
                 </div>
               </div>

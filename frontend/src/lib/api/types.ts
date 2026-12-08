@@ -74,6 +74,7 @@ export interface Asset {
   height: number | null;
   version: number | null;
   active: boolean;
+  includesSignature?: boolean;
   createdAt: string;
   updatedAt: string;
 }

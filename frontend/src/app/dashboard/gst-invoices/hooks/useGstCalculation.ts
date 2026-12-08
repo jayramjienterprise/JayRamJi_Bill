@@ -66,6 +66,11 @@ export function useGstCalculation({
 
   const abortRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
+  const latestPayloadRef = useRef({ customerId, placeOfSupply, items });
+
+  useEffect(() => {
+    latestPayloadRef.current = { customerId, placeOfSupply, items };
+  });
 
   const currentSignature = buildCalculationSignature({
     businessId,
@@ -85,6 +90,11 @@ export function useGstCalculation({
     }
 
     const targetSignature = currentSignature;
+    const {
+      customerId: snapCustomerId,
+      placeOfSupply: snapPos,
+      items: snapItems,
+    } = latestPayloadRef.current;
 
     const timer = setTimeout(async () => {
       if (abortRef.current) {
@@ -100,14 +110,14 @@ export function useGstCalculation({
       try {
         const res = await apiClient.calculateGstInvoice(
           {
-            customerId: customerId || null,
-            placeOfSupply: placeOfSupply?.stateCode
+            customerId: snapCustomerId || null,
+            placeOfSupply: snapPos?.stateCode
               ? {
-                  state: placeOfSupply.state || null,
-                  stateCode: placeOfSupply.stateCode,
+                  state: snapPos.state || null,
+                  stateCode: snapPos.stateCode,
                 }
               : null,
-            items,
+            items: snapItems,
           },
           {
             businessId,
@@ -145,7 +155,9 @@ export function useGstCalculation({
         abortRef.current.abort();
       }
     };
-  }, [businessId, customerId, enabled, currentSignature, items, placeOfSupply, tick]);
+    // Depend on serialized currentSignature instead of unstable object/array identities
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [businessId, enabled, currentSignature, tick]);
 
   const isActive = Boolean(businessId && enabled && items.length > 0);
   return {

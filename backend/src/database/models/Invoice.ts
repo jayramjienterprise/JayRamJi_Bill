@@ -82,6 +82,7 @@ export interface IInvoice extends Document {
   } | null;
   gstMetadata?: {
     totalTaxInWords?: string | null;
+    preferredInvoiceNumber?: string | null;
   } | null;
   issuance?: {
     isIssued?: boolean;
@@ -156,12 +157,22 @@ export interface IInvoice extends Document {
       provider: string;
       storageKey: string | null;
       secureUrl: string | null;
+      revisionNumber?: number | null;
+      templateVersion?: string | null;
       generatedAt: Date | null;
       checksum: string | null;
       errorMessage?: string | null;
       lastAttemptedAt?: Date | null;
       retryCount?: number;
     };
+    history?: Array<{
+      revisionNumber: number;
+      templateVersion: string;
+      storageKey?: string | null;
+      secureUrl?: string | null;
+      checksum?: string | null;
+      generatedAt: Date;
+    }>;
   };
   createdBy: mongoose.Types.ObjectId;
   finalizedBy: mongoose.Types.ObjectId | null;
@@ -355,6 +366,7 @@ const InvoiceSchema = new Schema<IInvoice>(
       type: new Schema(
         {
           totalTaxInWords: { type: String, default: null },
+          preferredInvoiceNumber: { type: String, default: null, trim: true },
         },
         { _id: false }
       ),
@@ -491,11 +503,29 @@ const InvoiceSchema = new Schema<IInvoice>(
         provider: { type: String, default: 'CLOUDINARY' },
         storageKey: { type: String, default: null },
         secureUrl: { type: String, default: null },
+        revisionNumber: { type: Number, default: null },
+        templateVersion: { type: String, default: null },
         generatedAt: { type: Date, default: null },
         checksum: { type: String, default: null },
         errorMessage: { type: String, default: null },
         lastAttemptedAt: { type: Date, default: null },
         retryCount: { type: Number, default: 0 },
+      },
+      history: {
+        type: [
+          new Schema(
+            {
+              revisionNumber: { type: Number, required: true },
+              templateVersion: { type: String, required: true },
+              storageKey: { type: String, default: null },
+              secureUrl: { type: String, default: null },
+              checksum: { type: String, default: null },
+              generatedAt: { type: Date, required: true },
+            },
+            { _id: false }
+          ),
+        ],
+        default: undefined,
       },
     },
     createdBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },

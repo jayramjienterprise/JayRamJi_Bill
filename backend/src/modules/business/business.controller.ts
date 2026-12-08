@@ -87,8 +87,12 @@ const updatePaymentSettingsSchema = z.object({
 
 const updateGstSeriesSchema = z.object({
   gstPrefix: z.string().trim().min(1, 'GST prefix is required'),
-  nextNumber: z.coerce.number().int().min(1, 'Starting number must be at least 1').max(999999),
-  padLength: z.coerce.number().int().min(4).max(6).optional(),
+  nextNumber: z.coerce
+    .number()
+    .int()
+    .min(1, 'Starting number must be at least 1')
+    .max(9999, 'Starting number cannot exceed 9999 for 4-digit GST series'),
+  padLength: z.coerce.number().int().min(4).max(4).optional(),
 });
 
 /**

@@ -21,6 +21,34 @@ jest.mock('../services/DocumentGenerationService', () => ({
       pngBuffer: Buffer.from('mock-png'),
       pdfBuffer: Buffer.from('mock-pdf'),
     }),
+    generateGstBuffers: jest.fn().mockResolvedValue({
+      pngBuffer: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64'
+      ),
+      pdfBuffer: Buffer.from('%PDF-1.4\n%MockGstPdf\n%%EOF\n'),
+      checksum: 'mock_gst_checksum',
+      pageCount: 1,
+    }),
+    generateGstDocuments: jest.fn().mockResolvedValue({
+      pngBuffer: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64'
+      ),
+      pdfBuffer: Buffer.from('%PDF-1.4\n%MockGstPdf\n%%EOF\n'),
+      checksum: 'mock_gst_checksum',
+      pageCount: 1,
+      snapshot: {
+        publicId: 'businesses/test/gst_invoices/test/rev_1_preview',
+        secureUrl: 'https://res.cloudinary.com/test-cloud/image/upload/v1/rev_1_preview.png',
+        width: 794,
+        height: 1123,
+      },
+      pdf: {
+        storageKey: 'businesses/test/gst_invoices/test/rev_1.pdf',
+        secureUrl: 'https://res.cloudinary.com/test-cloud/raw/upload/v1/rev_1.pdf',
+      },
+    }),
   },
 }));
 
@@ -288,7 +316,7 @@ describe('Phase 1 — Normal vs GST Invoice Isolation & Backward Compatibility',
       initialNextNumber: 3,
     });
     const allocB = await GstNumberingService.allocateNextNumber({ businessId: businessB._id });
-    expect(allocB.invoiceNumber).toBe('BIZB-GST-000003');
+    expect(allocB.invoiceNumber).toBe('BIZB-GST-0003');
   });
 
   it('checks exact invoice number availability across both normal and GST invoices within the business', async () => {
@@ -362,11 +390,20 @@ describe('Phase 1 — Normal vs GST Invoice Isolation & Backward Compatibility',
       expect(r.body.error.code).toBe('INVALID_INVOICE_TYPE');
     }
 
-    // Public PDF & PNG rendering must also block GST invoices from reaching normal renderer
-    const pubPdf = await request(app).get('/api/public/invoices/gst-public-token-test-123456/pdf');
-    const pubPng = await request(app).get('/api/public/invoices/gst-public-token-test-123456/png');
-    expect(pubPdf.status).toBe(400);
-    expect(pubPng.status).toBe(400);
+    // Public GST endpoints reject DRAFT invoices cleanly and route finalized GST through GST renderer without ever calling normal renderer
+    const pubInfo = await request(app).get('/api/public/invoices/gst-public-token-test-123456');
+    expect(pubInfo.status).toBe(400);
+    expect(pubInfo.body.error.code).toBe('INVOICE_NOT_EDITABLE');
+
+    await Invoice.updateOne({ _id: gstInvoiceA._id }, { $set: { status: 'FINALIZED' } });
+    const pubInfoFinal = await request(app).get('/api/public/invoices/gst-public-token-test-123456');
+    expect(pubInfoFinal.status).toBe(200);
+    expect(pubInfoFinal.body.data.invoice.invoiceType).toBe('GST');
+
+    // Without a mandatory signature asset snapshot, GST public PDF must fail cleanly rather than falling back to normal renderer
+    const pubPdfMissingSig = await request(app).get('/api/public/invoices/gst-public-token-test-123456/pdf');
+    expect(pubPdfMissingSig.status).toBe(400);
+    expect(pubPdfMissingSig.body.error.code).toBe('SIGNATURE_REQUIRED');
 
     expect(DocumentGenerationService.generateBuffers).not.toHaveBeenCalled();
     expect(DocumentGenerationService.generateDocuments).not.toHaveBeenCalled();

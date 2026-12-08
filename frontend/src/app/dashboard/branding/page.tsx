@@ -227,9 +227,11 @@ export default function BrandingPage() {
               )}
             </div>
             {activeStamp && (
-              <div className="mt-2 text-[10px] text-text-secondary space-y-0.5">
+              <div className="mt-2 text-[10px] text-text-secondary space-y-1.5">
                 <p>Format: {activeStamp.format} | Size: {activeStamp.width}x{activeStamp.height}px</p>
-                <p>Status: <span className="text-success-app font-semibold">ACTIVE</span></p>
+                <p>
+                  Status: <span className="text-success-app font-semibold">ACTIVE</span>
+                </p>
               </div>
             )}
           </div>

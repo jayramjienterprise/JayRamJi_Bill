@@ -229,7 +229,7 @@ describe('Phase 3 — GST Invoice Lifecycle, Snapshots, Revisions & ₹5,310 E2E
     expect(finalizeRes.status).toBe(200);
     const finalized = finalizeRes.body.data.invoice;
     expect(finalized.status).toBe('FINALIZED');
-    expect(finalized.invoiceNumber).toBe('JRE-GST-000003');
+    expect(finalized.invoiceNumber).toBe('JRE-GST-0003');
     expect(finalized.revisionNumber).toBe(1);
     expect(finalized.document.pdf.status).toBe('NOT_GENERATED');
     expect(finalized.businessSnapshot.tagline).toBe('YOUR SATISFACTION, OUR SUCCESS.');
@@ -287,7 +287,7 @@ describe('Phase 3 — GST Invoice Lifecycle, Snapshots, Revisions & ₹5,310 E2E
 
     expect(editRes.status).toBe(200);
     expect(editRes.body.data.revisionNumber).toBe(2);
-    expect(editRes.body.data.invoice.invoiceNumber).toBe('JRE-GST-000003'); // Number unchanged
+    expect(editRes.body.data.invoice.invoiceNumber).toBe('JRE-GST-0003'); // Number unchanged
     expect(editRes.body.data.invoice.totals.grandTotalMinor).toBe(649000); // 5310 + 1180
     expect(editRes.body.data.invoice.bankAccountSnapshot.ifsc).toBe('ICIC0000111');
     // Business/Asset snapshots still historical
@@ -383,9 +383,10 @@ describe('Phase 3 — GST Invoice Lifecycle, Snapshots, Revisions & ₹5,310 E2E
     expect(notesOnlyRes.status).toBe(200);
   });
 
-  it('does not consume GST sequence numbers when finalization preconditions fail, and supports draft delete', async () => {
-    // Missing signature precondition failure
+  it('does not consume GST sequence numbers when finalization preconditions fail, supports stamp-only/signature-only/both, and supports draft delete', async () => {
+    // 1. Neither signature nor stamp active -> precondition failure
     await Asset.updateOne({ _id: sigAsset._id }, { $set: { active: false } });
+    await Asset.updateOne({ _id: stampAsset._id }, { $set: { active: false } });
 
     const draftRes = await request(app)
       .post('/api/gst-invoices')
@@ -412,17 +413,52 @@ describe('Phase 3 — GST Invoice Lifecycle, Snapshots, Revisions & ₹5,310 E2E
       .get('/api/gst-invoices/number/next')
       .set('Authorization', `Bearer ${token}`)
       .set('x-business-id', business._id.toString());
-    expect(nextRes.body.data.nextNumber).toBe('JRE-GST-000003');
+    expect(nextRes.body.data.nextNumber).toBe('JRE-GST-0003');
 
-    // Re-enable signature and finalize -> gets JRE-GST-000003; next draft finalized gets JRE-GST-000004
-    await Asset.updateOne({ _id: sigAsset._id }, { $set: { active: true } });
+    // 2. Stamp-only active (no separate signature) -> finalizes cleanly and preserves original STAMP snapshot
+    await Asset.updateOne({ _id: stampAsset._id }, { $set: { active: true } });
+    const stampOnlyWs = await request(app)
+      .get('/api/gst-invoices/workspace-context')
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString());
+    expect(stampOnlyWs.status).toBe(200);
+    expect(stampOnlyWs.body.data.assets.authorizedSignatureReady).toBe(true);
+    expect(stampOnlyWs.body.data.assets.stamp.cloudinaryPublicId).toBe('stamp_v1');
+    expect(stampOnlyWs.body.data.assets.signature).toBeNull();
+
     const okFinalize = await request(app)
       .post(`/api/gst-invoices/${draftId}/finalize`)
       .set('Authorization', `Bearer ${token}`)
       .set('x-business-id', business._id.toString())
       .send({});
     expect(okFinalize.status).toBe(200);
-    expect(okFinalize.body.data.invoice.invoiceNumber).toBe('JRE-GST-000003');
+    expect(okFinalize.body.data.invoice.invoiceNumber).toBe('JRE-GST-0003');
+    expect(okFinalize.body.data.invoice.assetSnapshot.stamp.cloudinaryPublicId).toBe('stamp_v1');
+    expect(okFinalize.body.data.invoice.assetSnapshot.signature).toBeNull();
+
+    // 3. Re-enable signature while stamp disabled (Signature-only) and verify both-active snapshot
+    await Asset.updateOne({ _id: stampAsset._id }, { $set: { active: false } });
+    await Asset.updateOne({ _id: sigAsset._id }, { $set: { active: true } });
+    const sigOnlyDraft = await request(app)
+      .post('/api/gst-invoices')
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString())
+      .send({
+        invoiceDate: '2026-09-10',
+        customerId: customerIntra._id.toString(),
+        selectedBankAccountId: bankAcc._id.toString(),
+        items: [{ description: 'Signature Only', quantity: 1, enteredUnitPriceMinor: 50000 }],
+      });
+    const sigOnlyFin = await request(app)
+      .post(`/api/gst-invoices/${sigOnlyDraft.body.data.invoice._id}/finalize`)
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString())
+      .send({});
+    expect(sigOnlyFin.status).toBe(200);
+    expect(sigOnlyFin.body.data.invoice.invoiceNumber).toBe('JRE-GST-0004');
+    expect(sigOnlyFin.body.data.invoice.assetSnapshot.signature.cloudinaryPublicId).toBe('sig_v1');
+    expect(sigOnlyFin.body.data.invoice.assetSnapshot.stamp).toBeNull();
+    await Asset.updateOne({ _id: stampAsset._id }, { $set: { active: true } });
 
     // Delete finalized invoice must fail
     const delFinalized = await request(app)
@@ -452,6 +488,82 @@ describe('Phase 3 — GST Invoice Lifecycle, Snapshots, Revisions & ₹5,310 E2E
       .get('/api/gst-invoices/number/next')
       .set('Authorization', `Bearer ${token}`)
       .set('x-business-id', business._id.toString());
-    expect(nextAfterDelete.body.data.nextNumber).toBe('JRE-GST-000004');
+    expect(nextAfterDelete.body.data.nextNumber).toBe('JRE-GST-0005');
+  });
+
+  it('supports editable custom GST invoice numbers with availability checks and duplicate conflict protection', async () => {
+    // Save draft with custom preferredInvoiceNumber
+    const customDraft = await request(app)
+      .post('/api/gst-invoices')
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString())
+      .send({
+        invoiceDate: '2026-09-10',
+        customerId: customerIntra._id.toString(),
+        selectedBankAccountId: bankAcc._id.toString(),
+        customInvoiceNumber: 'JRE-2627-000099',
+        paymentTerms: 'WITHIN 15 DAYS CLEAR PAYMENT',
+        termsAndConditions: [
+          'GOODS ONCE SOLD WILL NOT BE TAKEN BACK.',
+          'INTEREST @ 18% P.A. WILL BE CHARGED IF THE BILL IS NOT PAID WITHIN THE DUE DATE.',
+        ],
+        items: [{ description: 'Custom Num Work', quantity: 1, enteredUnitPriceMinor: 100000 }],
+      });
+    expect(customDraft.status).toBe(201);
+    const customDraftId = customDraft.body.data.invoice._id;
+    expect(customDraft.body.data.invoice.invoiceNumber).toBeNull();
+    expect(customDraft.body.data.invoice.gstMetadata.preferredInvoiceNumber).toBe('JRE-2627-000099');
+
+    // Availability check returns true before finalization
+    const availBefore = await request(app)
+      .get('/api/gst-invoices/number/check?invoiceNumber=JRE-2627-000099')
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString());
+    expect(availBefore.status).toBe(200);
+    expect(availBefore.body.data.available).toBe(true);
+
+    // Preview exposes preferred custom invoice number
+    const previewBefore = await request(app)
+      .get(`/api/gst-invoices/${customDraftId}/preview`)
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString());
+    expect(previewBefore.status).toBe(200);
+    expect(previewBefore.body.data.preview.invoice.invoiceNumber).toBe('JRE-2627-000099');
+
+    // Finalize assigns the custom number cleanly
+    const finCustom = await request(app)
+      .post(`/api/gst-invoices/${customDraftId}/finalize`)
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString())
+      .send({ customInvoiceNumber: 'JRE-2627-000099' });
+    expect(finCustom.status).toBe(200);
+    expect(finCustom.body.data.invoice.invoiceNumber).toBe('JRE-2627-000099');
+
+    // Availability check returns false after finalization
+    const availAfter = await request(app)
+      .get('/api/gst-invoices/number/check?invoiceNumber=JRE-2627-000099')
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString());
+    expect(availAfter.status).toBe(200);
+    expect(availAfter.body.data.available).toBe(false);
+
+    // Attempting to finalize a second draft with the already-used custom number fails with 409
+    const dupDraft = await request(app)
+      .post('/api/gst-invoices')
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString())
+      .send({
+        invoiceDate: '2026-09-10',
+        customerId: customerIntra._id.toString(),
+        selectedBankAccountId: bankAcc._id.toString(),
+        items: [{ description: 'Dup Check', quantity: 1, enteredUnitPriceMinor: 50000 }],
+      });
+    const dupFin = await request(app)
+      .post(`/api/gst-invoices/${dupDraft.body.data.invoice._id}/finalize`)
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString())
+      .send({ customInvoiceNumber: 'JRE-2627-000099' });
+    expect(dupFin.status).toBe(409);
+    expect(dupFin.body.error.code).toBe('INVOICE_NUMBER_ALREADY_EXISTS');
   });
 });

@@ -55,7 +55,7 @@ describe('Phase 1 — GST Numbering Infrastructure, Concurrency & Database Index
     });
   });
 
-  it('allocates JRE-GST-000003, 000004, 000005 in order after initializing at 3', async () => {
+  it('allocates JRE-GST-0003, 0004, 0005 in order after initializing at 3', async () => {
     await GstNumberingService.initializeSequence({
       businessId: jreBusiness._id,
       prefix: 'JRE-GST',
@@ -63,25 +63,25 @@ describe('Phase 1 — GST Numbering Infrastructure, Concurrency & Database Index
     });
 
     const peek1 = await GstNumberingService.peekNextNumber({ businessId: jreBusiness._id });
-    expect(peek1.invoiceNumber).toBe('JRE-GST-000003');
+    expect(peek1.invoiceNumber).toBe('JRE-GST-0003');
     expect(peek1.nextNumber).toBe(3);
 
     const alloc1 = await GstNumberingService.allocateNextNumber({ businessId: jreBusiness._id });
     const alloc2 = await GstNumberingService.allocateNextNumber({ businessId: jreBusiness._id });
     const alloc3 = await GstNumberingService.allocateNextNumber({ businessId: jreBusiness._id });
 
-    expect(alloc1.invoiceNumber).toBe('JRE-GST-000003');
-    expect(alloc2.invoiceNumber).toBe('JRE-GST-000004');
-    expect(alloc3.invoiceNumber).toBe('JRE-GST-000005');
+    expect(alloc1.invoiceNumber).toBe('JRE-GST-0003');
+    expect(alloc2.invoiceNumber).toBe('JRE-GST-0004');
+    expect(alloc3.invoiceNumber).toBe('JRE-GST-0005');
 
     const peekAfter = await GstNumberingService.peekNextNumber({ businessId: jreBusiness._id });
-    expect(peekAfter.invoiceNumber).toBe('JRE-GST-000006');
+    expect(peekAfter.invoiceNumber).toBe('JRE-GST-0006');
   });
 
   it('peekNextNumber does not increment or create counter records', async () => {
     const peekBefore = await GstNumberingService.peekNextNumber({ businessId: jreBusiness._id });
     expect(peekBefore.isInitialized).toBe(false);
-    expect(peekBefore.invoiceNumber).toBe('JRE-GST-000001');
+    expect(peekBefore.invoiceNumber).toBe('JRE-GST-0001');
 
     const seqCount = await InvoiceSequence.countDocuments({
       businessId: jreBusiness._id,
@@ -90,7 +90,7 @@ describe('Phase 1 — GST Numbering Infrastructure, Concurrency & Database Index
     expect(seqCount).toBe(0);
   });
 
-  it('reinitialization never resets or decreases an advanced counter and respects existing/cancelled GST invoices', async () => {
+  it('reinitialization never resets or decreases an advanced counter and respects existing/cancelled 6-digit & 4-digit GST invoices', async () => {
     await GstNumberingService.initializeSequence({
       businessId: jreBusiness._id,
       prefix: 'JRE-GST',
@@ -107,7 +107,7 @@ describe('Phase 1 — GST Numbering Infrastructure, Concurrency & Database Index
     });
     expect(reinitSeq.nextNumber).toBe(5);
 
-    // Insert a cancelled GST invoice at 000007
+    // Insert a cancelled historical 6-digit GST invoice at 000007
     await Invoice.create({
       businessId: jreBusiness._id,
       invoiceType: 'GST',
@@ -129,7 +129,7 @@ describe('Phase 1 — GST Numbering Infrastructure, Concurrency & Database Index
       createdBy: userId,
     });
 
-    // Safe reinitialization detects cancelled 000007 and advances counter to 8
+    // Safe reinitialization detects cancelled 000007 and advances counter to 8 (4-digit output)
     const bumpedSeq = await GstNumberingService.initializeSequence({
       businessId: jreBusiness._id,
       prefix: 'JRE-GST',
@@ -138,13 +138,17 @@ describe('Phase 1 — GST Numbering Infrastructure, Concurrency & Database Index
     expect(bumpedSeq.nextNumber).toBe(8);
 
     const nextAlloc = await GstNumberingService.allocateNextNumber({ businessId: jreBusiness._id });
-    expect(nextAlloc.invoiceNumber).toBe('JRE-GST-000008');
+    expect(nextAlloc.invoiceNumber).toBe('JRE-GST-0008');
+
+    // Historical 6-digit invoice remains unchanged in DB
+    const historicalDoc = await Invoice.findOne({ businessId: jreBusiness._id, invoiceNumber: 'JRE-GST-000007' });
+    expect(historicalDoc).not.toBeNull();
   });
 
   it('does not automatically assign JRE-GST prefix to other businesses', async () => {
     const peekOther = await GstNumberingService.peekNextNumber({ businessId: otherBusiness._id });
     expect(peekOther.prefix).toBe('GST');
-    expect(peekOther.invoiceNumber).toBe('GST-000001');
+    expect(peekOther.invoiceNumber).toBe('GST-0001');
 
     const customPrefixBiz = await Business.create({
       name: 'Alpha Cooling',
@@ -153,25 +157,33 @@ describe('Phase 1 — GST Numbering Infrastructure, Concurrency & Database Index
     });
     const peekCustom = await GstNumberingService.peekNextNumber({ businessId: customPrefixBiz._id });
     expect(peekCustom.prefix).toBe('AC-GST');
-    expect(peekCustom.invoiceNumber).toBe('AC-GST-000001');
+    expect(peekCustom.invoiceNumber).toBe('AC-GST-0001');
   });
 
-  it('rejects invalid or excessively long prefixes and handles sequence overflow explicitly', async () => {
+  it('rejects invalid or excessively long prefixes and handles 4-digit sequence overflow explicitly', async () => {
     expect(() => GstNumberingService.validateGstPrefix('')).toThrow();
     expect(() => GstNumberingService.validateGstPrefix('INVALID-')).toThrow();
-    expect(() => GstNumberingService.validateGstPrefix('ABCDEFGHIJ')).toThrow(); // 10 chars -> 17 total
+    expect(() => GstNumberingService.validateGstPrefix('ABCDEFGHIJ')).toThrow(); // 10 chars -> blocked
 
-    // Set counter at max boundary 999999
+    // Verify requested 4-digit formatting milestones (3, 9, 10, 100, 1000)
+    expect(GstNumberingService.formatInvoiceNumber('JRE-2627', 3)).toBe('JRE-2627-0003');
+    expect(GstNumberingService.formatInvoiceNumber('JRE-2627', 9)).toBe('JRE-2627-0009');
+    expect(GstNumberingService.formatInvoiceNumber('JRE-2627', 10)).toBe('JRE-2627-0010');
+    expect(GstNumberingService.formatInvoiceNumber('JRE-2627', 100)).toBe('JRE-2627-0100');
+    expect(GstNumberingService.formatInvoiceNumber('JRE-2627', 1000)).toBe('JRE-2627-1000');
+    expect(() => GstNumberingService.formatInvoiceNumber('JRE-2627', 10000)).toThrow(/overflow/i);
+
+    // Set counter at max 4-digit boundary 9999
     await GstNumberingService.initializeSequence({
       businessId: jreBusiness._id,
       prefix: 'JRE-GST',
-      initialNextNumber: 999999,
+      initialNextNumber: 9999,
     });
 
     const lastAllowed = await GstNumberingService.allocateNextNumber({ businessId: jreBusiness._id });
-    expect(lastAllowed.invoiceNumber).toBe('JRE-GST-999999');
+    expect(lastAllowed.invoiceNumber).toBe('JRE-GST-9999');
 
-    // Next allocation must throw overflow error
+    // Next allocation beyond 9999 must throw overflow error cleanly
     await expect(
       GstNumberingService.allocateNextNumber({ businessId: jreBusiness._id })
     ).rejects.toThrow(/overflow/i);
@@ -340,5 +352,62 @@ describe('Phase 1 — GST Numbering Infrastructure, Concurrency & Database Index
       key: NORMAL_SEQUENCE_KEY,
     });
     expect(normalSeqCount).toBe(0);
+  });
+
+  it('migrates legacy 6-digit sequence counters cleanly to 4-digit formatting without resetting sequence or altering historical 6-digit invoices', async () => {
+    await Business.updateOne(
+      { _id: jreBusiness._id },
+      { $set: { 'invoiceSettings.gstPrefix': 'JRE-2627', 'invoiceSettings.gstNumberPadding': 6 } }
+    );
+    await InvoiceSequence.collection.insertOne({
+      businessId: jreBusiness._id,
+      key: GST_SEQUENCE_KEY,
+      prefix: 'JRE-2627',
+      nextNumber: 3,
+      padLength: 6,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await Invoice.create({
+      businessId: jreBusiness._id,
+      invoiceType: 'GST',
+      invoiceNumber: 'JRE-2627-000002',
+      invoiceDate: new Date(),
+      status: 'FINALIZED',
+      items: [],
+      totals: {
+        subtotalMinor: 0,
+        discountMinor: 0,
+        taxableAmountMinor: 0,
+        taxes: [],
+        taxTotalMinor: 0,
+        roundingMinor: 0,
+        grandTotalMinor: 0,
+        currency: 'INR',
+      },
+      paymentSummary: { paidAmountMinor: 0, dueAmountMinor: 0, status: 'UNPAID' },
+      createdBy: userId,
+    });
+
+    const peek = await GstNumberingService.peekNextNumber({ businessId: jreBusiness._id });
+    expect(peek.invoiceNumber).toBe('JRE-2627-0003');
+    expect(peek.nextNumber).toBe(3);
+
+    const alloc = await GstNumberingService.allocateNextNumber({ businessId: jreBusiness._id });
+    expect(alloc.invoiceNumber).toBe('JRE-2627-0003');
+
+    // Historical 6-digit finalized invoice remains untouched
+    const historical = await Invoice.findOne({ businessId: jreBusiness._id, invoiceNumber: 'JRE-2627-000002' });
+    expect(historical).not.toBeNull();
+
+    // Historical 6-digit invoice prevents rewinding counter back to 2 under 4-digit format
+    await expect(
+      GstNumberingService.updateManualSeries({
+        businessId: jreBusiness._id,
+        gstPrefix: 'JRE-2627',
+        nextNumber: 2,
+        padLength: 4,
+      })
+    ).rejects.toMatchObject({ statusCode: 409, errorCode: 'GST_SERIES_NUMBER_CONFLICT' });
   });
 });

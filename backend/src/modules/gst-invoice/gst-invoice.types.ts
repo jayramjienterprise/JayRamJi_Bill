@@ -66,6 +66,7 @@ export interface CreateGstInvoiceInput {
   paymentTerms?: string | null;
   termsAndConditions?: string[];
   notes?: string | null;
+  customInvoiceNumber?: string | null;
   paymentStatus?: 'UNPAID' | 'PAID' | 'PARTIAL';
   payment?: GstDraftPaymentInput | null;
 }
@@ -81,6 +82,7 @@ export interface UpdateGstInvoiceInput {
   paymentTerms?: string | null;
   termsAndConditions?: string[];
   notes?: string | null;
+  customInvoiceNumber?: string | null;
   paymentStatus?: 'UNPAID' | 'PAID' | 'PARTIAL';
   payment?: GstDraftPaymentInput | null;
   revisionReason?: string;
@@ -88,6 +90,7 @@ export interface UpdateGstInvoiceInput {
 }
 
 export interface FinalizeGstInvoiceInput {
+  customInvoiceNumber?: string | null;
   selectedBankAccountId?: string | null;
   paymentStatus?: 'UNPAID' | 'PAID' | 'PARTIAL';
   payment?: GstDraftPaymentInput | null;

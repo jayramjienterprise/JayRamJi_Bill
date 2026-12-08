@@ -152,15 +152,40 @@ export interface GstIssuanceMetadata {
   reportedAt?: string | null;
 }
 
+export interface GstDocumentHistoryEntry {
+  revisionNumber: number;
+  templateVersion: string;
+  storageKey?: string | null;
+  secureUrl?: string | null;
+  checksum?: string | null;
+  generatedAt: string;
+}
+
 export interface GstDocumentStatus {
   snapshot?: {
     status: 'NOT_GENERATED' | 'GENERATING' | 'READY' | 'FAILED';
     secureUrl?: string | null;
+    errorMessage?: string | null;
+    generatedAt?: string | null;
+    checksum?: string | null;
   };
   pdf?: {
     status: 'NOT_GENERATED' | 'GENERATING' | 'READY' | 'FAILED';
     secureUrl?: string | null;
+    storageKey?: string | null;
+    revisionNumber?: number | null;
+    templateVersion?: string | null;
+    errorMessage?: string | null;
+    generatedAt?: string | null;
+    checksum?: string | null;
   };
+  history?: GstDocumentHistoryEntry[];
+}
+
+export interface GstPublicAccessInfo {
+  enabled: boolean;
+  createdAt?: string | null;
+  expiresAt?: string | null;
 }
 
 export interface GstInvoice {
@@ -184,6 +209,7 @@ export interface GstInvoice {
   bankAccountSnapshot?: GstBankAccountSnapshot | null;
   gstMetadata?: {
     totalTaxInWords?: string | null;
+    preferredInvoiceNumber?: string | null;
   } | null;
   items: GstInvoiceItem[];
   totals?: GstInvoiceTotals;
@@ -195,6 +221,7 @@ export interface GstInvoice {
   paymentSummary?: GstPaymentSummary;
   issuance?: GstIssuanceMetadata | null;
   document?: GstDocumentStatus;
+  publicAccess?: GstPublicAccessInfo | null;
   createdBy: string;
   finalizedBy?: string | null;
   cancelledBy?: string | null;
@@ -239,6 +266,23 @@ export interface GstNextNumberResponse {
   prefix: string;
   padLength?: number;
   isInitialized: boolean;
+}
+
+export interface GstWorkspaceContextResponse {
+  nextNumber: string | null;
+  sequenceNumber: number | null;
+  prefix: string | null;
+  isInitialized: boolean;
+  error: string | null;
+  bankDetails: GstBankAccountSnapshot | null;
+  bankDetailsComplete: boolean;
+  missingBankFields: string[];
+  assets: {
+    logo: GstAssetRef | null;
+    stamp: GstAssetRef | null;
+    signature: GstAssetRef | null;
+    authorizedSignatureReady: boolean;
+  };
 }
 
 export interface UpdateGstSeriesPayload {
@@ -308,6 +352,7 @@ export interface CreateGstInvoicePayload {
   paymentTerms?: string | null;
   termsAndConditions?: string[];
   notes?: string | null;
+  customInvoiceNumber?: string | null;
   paymentStatus?: 'UNPAID' | 'PAID' | 'PARTIAL';
   payment?: GstDraftPaymentInput | null;
 }
@@ -323,6 +368,7 @@ export interface UpdateGstInvoicePayload {
   paymentTerms?: string | null;
   termsAndConditions?: string[];
   notes?: string | null;
+  customInvoiceNumber?: string | null;
   paymentStatus?: 'UNPAID' | 'PAID' | 'PARTIAL';
   payment?: GstDraftPaymentInput | null;
   revisionReason?: string;
@@ -330,6 +376,7 @@ export interface UpdateGstInvoicePayload {
 }
 
 export interface FinalizeGstInvoicePayload {
+  customInvoiceNumber?: string | null;
   selectedBankAccountId?: string | null;
   paymentStatus?: 'UNPAID' | 'PAID' | 'PARTIAL';
   payment?: GstDraftPaymentInput | null;
@@ -419,3 +466,50 @@ export type GstInvoiceRevision = InvoiceRevision;
 export type GstPaymentRecord = PaymentRecord & {
   paymentAccountSnapshot?: PaymentAccountSnapshot | null;
 };
+
+export interface GstShareLinkResponse {
+  shareUrl: string;
+  token?: string;
+  expiresAt: string | null;
+  createdAt?: string | null;
+}
+
+export interface GstRetryPdfResponse {
+  document: GstDocumentStatus;
+  pdf: GstDocumentStatus['pdf'];
+  snapshot: GstDocumentStatus['snapshot'];
+  revisionNumber: number;
+  checksum: string;
+}
+
+export interface GstPublicInvoicePayload {
+  id: string;
+  invoiceType: 'GST';
+  invoiceNumber: string | null;
+  invoiceDate: string;
+  dueDate?: string | null;
+  financialYear?: string | null;
+  status: GstInvoiceStatus;
+  supplyType: GstSupplyType;
+  placeOfSupply: {
+    state: string | null;
+    stateCode: string | null;
+  };
+  business: GstBusinessSnapshot;
+  customer: GstCustomerSnapshot;
+  bankDetails: GstBankAccountSnapshot | null;
+  items: GstPreviewDto['items'];
+  gstSummary: GstSummaryRow[];
+  totals: GstPreviewDto['totals'];
+  amountInWords: string;
+  totalTaxInWords: string | null;
+  paymentTerms: string | null;
+  termsAndConditions: string[];
+  notes: string | null;
+  assets: GstAssetSnapshot;
+  paymentSummary: GstPaymentSummary;
+  pdfUrl: string;
+  snapshotUrl?: string;
+  currency: 'INR';
+  preview: GstPreviewDto;
+}

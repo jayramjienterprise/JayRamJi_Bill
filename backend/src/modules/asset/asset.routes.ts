@@ -6,6 +6,7 @@ import {
   listAssets,
   activateAsset,
   deactivateAsset,
+  updateAssetSignatureMode,
 } from './asset.controller';
 
 const router = Router();
@@ -20,6 +21,7 @@ router.use(requireBusiness);
 router.post('/', requireRole(['OWNER', 'ADMIN']), upload.single('file'), uploadAsset);
 router.patch('/:assetId/activate', requireRole(['OWNER', 'ADMIN']), activateAsset);
 router.patch('/:assetId/deactivate', requireRole(['OWNER', 'ADMIN']), deactivateAsset);
+router.patch('/:assetId/signature-mode', requireRole(['OWNER', 'ADMIN']), updateAssetSignatureMode);
 
 // STAFF can read/list assets to render template previews
 router.get('/', listAssets);

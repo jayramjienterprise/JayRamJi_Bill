@@ -9,7 +9,6 @@ export const HSN_SAC_REGEX = /^(\d{4}|\d{6}|\d{8})$/;
 
 export const GST_PROTECTED_FIELDS = [
   'invoiceNumber',
-  'customInvoiceNumber',
   'invoiceType',
   'status',
   'financialYear',
@@ -297,6 +296,7 @@ export const createGstInvoiceSchema = z.object({
       paymentTerms: z.string().trim().max(250).nullable().optional(),
       termsAndConditions: z.array(z.string().trim().max(500)).max(50).optional(),
       notes: z.string().trim().max(2000).nullable().optional(),
+      customInvoiceNumber: nullableTrimmedStr(64),
       paymentStatus: z.enum(['UNPAID', 'PAID', 'PARTIAL']).optional(),
       payment: draftPaymentSchema.nullable().optional(),
     })
@@ -325,6 +325,7 @@ export const updateGstInvoiceSchema = z.object({
       paymentTerms: z.string().trim().max(250).nullable().optional(),
       termsAndConditions: z.array(z.string().trim().max(500)).max(50).optional(),
       notes: z.string().trim().max(2000).nullable().optional(),
+      customInvoiceNumber: nullableTrimmedStr(64),
       paymentStatus: z.enum(['UNPAID', 'PAID', 'PARTIAL']).optional(),
       payment: draftPaymentSchema.nullable().optional(),
       revisionReason: z.string().trim().max(500).optional(),
@@ -339,6 +340,7 @@ export const finalizeGstInvoiceSchema = z.object({
   }),
   body: z
     .object({
+      customInvoiceNumber: nullableTrimmedStr(64),
       selectedBankAccountId: z.preprocess(
         (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
         objectIdSchema.nullable().optional()
@@ -425,4 +427,26 @@ export const listGstInvoicesSchema = z.object({
     sortBy: z.enum(['createdAt', 'invoiceDate', 'invoiceNumber', 'grandTotalMinor']).optional(),
     sortOrder: z.enum(['asc', 'desc']).optional(),
   }),
+});
+
+export const downloadGstInvoiceSchema = z.object({
+  params: z.object({
+    id: objectIdSchema,
+  }),
+  query: z.object({
+    format: z.enum(['pdf', 'png']).default('pdf'),
+    disposition: z.enum(['attachment', 'inline']).default('attachment'),
+  }),
+});
+
+export const shareGstInvoiceSchema = z.object({
+  params: z.object({
+    id: objectIdSchema,
+  }),
+  body: z
+    .object({
+      expiresAt: dateValueSchema.nullable().optional(),
+    })
+    .passthrough()
+    .optional(),
 });

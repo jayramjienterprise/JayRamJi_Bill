@@ -10,6 +10,7 @@ export interface IAsset extends Document {
   height: number | null;
   version: number | null;
   active: boolean;
+  includesSignature?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -56,6 +57,10 @@ const AssetSchema = new Schema<IAsset>(
       required: true,
       default: true,
       index: true,
+    },
+    includesSignature: {
+      type: Boolean,
+      default: false,
     },
   },
   {

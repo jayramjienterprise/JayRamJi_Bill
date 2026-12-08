@@ -2,6 +2,7 @@
 node_modules/
 /jspm_packages/
 /web_modules/
+artifacts
 
 # Next.js build output
 .next/

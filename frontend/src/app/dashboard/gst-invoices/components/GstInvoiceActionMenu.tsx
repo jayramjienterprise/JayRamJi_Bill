@@ -21,6 +21,9 @@ interface GstInvoiceActionMenuProps {
   invoice: GstInvoice;
   onDeleteDraft?: (invoice: GstInvoice) => void;
   onCancelInvoice?: (invoice: GstInvoice) => void;
+  onDownloadPdf?: (invoice: GstInvoice) => void;
+  onShareInvoice?: (invoice: GstInvoice) => void;
+  onPrintInvoice?: (invoice: GstInvoice) => void;
 }
 
 interface MenuItemConfig {
@@ -28,13 +31,19 @@ interface MenuItemConfig {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   href?: string;
-  action?: 'delete' | 'cancel';
-  disabledPhase?: string;
+  action?: 'delete' | 'cancel' | 'download' | 'share' | 'print';
   danger?: boolean;
   suffixBadge?: string;
 }
 
-function getActionsForStatus(invoice: GstInvoice): MenuItemConfig[] {
+function getActionsForStatus(
+  invoice: GstInvoice,
+  handlers: {
+    hasDownload: boolean;
+    hasShare: boolean;
+    hasPrint: boolean;
+  }
+): MenuItemConfig[] {
   const id = invoice._id || invoice.id || '';
   const isLocked = Boolean(invoice.issuance?.isIssued || invoice.issuance?.isReported);
 
@@ -42,6 +51,7 @@ function getActionsForStatus(invoice: GstInvoice): MenuItemConfig[] {
     return [
       { id: 'view', label: 'View Details', icon: Eye, href: `/dashboard/gst-invoices/detail/${id}` },
       { id: 'edit', label: 'Edit / Finalize Draft', icon: FileEdit, href: `/dashboard/gst-invoices/edit/${id}` },
+      { id: 'preview', label: 'Draft Preview', icon: Printer, href: `/dashboard/gst-invoices/preview/${id}` },
       { id: 'delete', label: 'Delete Draft', icon: Trash2, action: 'delete', danger: true },
     ];
   }
@@ -55,7 +65,12 @@ function getActionsForStatus(invoice: GstInvoice): MenuItemConfig[] {
         icon: History,
         href: `/dashboard/gst-invoices/detail/${id}?action=revisions`,
       },
-      { id: 'download', label: 'Download PDF', icon: Download, disabledPhase: 'Phase 6' },
+      ...(handlers.hasDownload
+        ? [{ id: 'download', label: 'Download PDF', icon: Download, action: 'download' as const }]
+        : [{ id: 'download', label: 'Open PDF Preview', icon: Download, href: `/dashboard/gst-invoices/preview/${id}` }]),
+      ...(handlers.hasPrint
+        ? [{ id: 'print', label: 'Print Invoice', icon: Printer, action: 'print' as const }]
+        : [{ id: 'print', label: 'Print Preview', icon: Printer, href: `/dashboard/gst-invoices/preview/${id}` }]),
     ];
   }
 
@@ -80,9 +95,15 @@ function getActionsForStatus(invoice: GstInvoice): MenuItemConfig[] {
       icon: History,
       href: `/dashboard/gst-invoices/detail/${id}?action=revisions`,
     },
-    { id: 'download', label: 'Download PDF', icon: Download, disabledPhase: 'Phase 6' },
-    { id: 'share', label: 'Share Invoice', icon: Share2, disabledPhase: 'Phase 6' },
-    { id: 'print', label: 'Print Invoice', icon: Printer, disabledPhase: 'Phase 6' },
+    handlers.hasDownload
+      ? { id: 'download', label: 'Download PDF', icon: Download, action: 'download' }
+      : { id: 'download', label: 'Download PDF', icon: Download, href: `/dashboard/gst-invoices/preview/${id}` },
+    handlers.hasShare
+      ? { id: 'share', label: 'Share Invoice', icon: Share2, action: 'share' }
+      : { id: 'share', label: 'Share Invoice', icon: Share2, href: `/dashboard/gst-invoices/detail/${id}?action=share` },
+    handlers.hasPrint
+      ? { id: 'print', label: 'Print Invoice', icon: Printer, action: 'print' }
+      : { id: 'print', label: 'Print Invoice', icon: Printer, href: `/dashboard/gst-invoices/preview/${id}` },
     { id: 'cancel', label: 'Cancel Invoice', icon: Ban, action: 'cancel', danger: true },
   ];
 }
@@ -91,6 +112,9 @@ export default function GstInvoiceActionMenu({
   invoice,
   onDeleteDraft,
   onCancelInvoice,
+  onDownloadPdf,
+  onShareInvoice,
+  onPrintInvoice,
 }: GstInvoiceActionMenuProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -113,7 +137,11 @@ export default function GstInvoiceActionMenu({
     };
   }, [open]);
 
-  const actions = getActionsForStatus(invoice);
+  const actions = getActionsForStatus(invoice, {
+    hasDownload: Boolean(onDownloadPdf),
+    hasShare: Boolean(onShareInvoice),
+    hasPrint: Boolean(onPrintInvoice),
+  });
   const labelRef =
     invoice.invoiceNumber || `Draft #${(invoice._id || invoice.id || '').slice(-6).toUpperCase()}`;
 
@@ -141,27 +169,6 @@ export default function GstInvoiceActionMenu({
           </div>
           {actions.map((item) => {
             const Icon = item.icon;
-            if (item.disabledPhase) {
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="menuitem"
-                  disabled
-                  title={`${item.label} will be enabled in ${item.disabledPhase}`}
-                  className="w-full px-3 py-2 flex items-center justify-between text-left text-xs text-text-disabled cursor-not-allowed hover:bg-surface-2-app/40"
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span className="truncate font-medium">{item.label}</span>
-                  </span>
-                  <span className="ml-2 px-1.5 py-0.5 rounded bg-surface-2-app border border-border-app text-[10px] font-semibold text-text-muted shrink-0">
-                    {item.disabledPhase}
-                  </span>
-                </button>
-              );
-            }
-
             if (item.href) {
               return (
                 <Link
@@ -193,6 +200,9 @@ export default function GstInvoiceActionMenu({
                   setOpen(false);
                   if (item.action === 'delete') onDeleteDraft?.(invoice);
                   if (item.action === 'cancel') onCancelInvoice?.(invoice);
+                  if (item.action === 'download') onDownloadPdf?.(invoice);
+                  if (item.action === 'share') onShareInvoice?.(invoice);
+                  if (item.action === 'print') onPrintInvoice?.(invoice);
                 }}
                 className={`w-full px-3 py-2 flex items-center gap-2 text-left text-xs cursor-pointer transition-colors ${
                   item.danger

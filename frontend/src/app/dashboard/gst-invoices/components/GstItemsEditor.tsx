@@ -4,8 +4,14 @@ import React, { useMemo, useState } from 'react';
 import { PackagePlus, Plus, Search, Wrench } from 'lucide-react';
 import type { Product } from '../../../../lib/api/types';
 import type { GstInvoiceItem } from '../../../../lib/api/gst-invoice.types';
-import { paiseToRupeeInput } from '../../../../lib/utils/gstFormat';
-import GstItemRow, { type GstEditableItemRow } from './GstItemRow';
+import {
+  applyCatalogueQuickAdd,
+  createNewGstItemRow,
+  type GstEditableItemRow,
+} from '../../../../lib/utils/gstQuickAdd';
+import GstItemRow from './GstItemRow';
+
+export { applyCatalogueQuickAdd, createNewGstItemRow };
 
 interface GstItemsEditorProps {
   rows: GstEditableItemRow[];
@@ -13,29 +19,9 @@ interface GstItemsEditorProps {
   products: Product[];
   disabled?: boolean;
   onAddRow: (row: GstEditableItemRow) => void;
+  onQuickAddProduct: (product: Product) => void;
   onUpdateRow: (rowId: string, patch: Partial<GstEditableItemRow>) => void;
   onRemoveRow: (rowId: string) => void;
-}
-
-export function createNewGstItemRow(overrides: Partial<GstEditableItemRow> = {}): GstEditableItemRow {
-  const rowId =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-
-  return {
-    rowId,
-    productId: null,
-    type: 'PRODUCT',
-    description: '',
-    hsnSac: '', // Strictly manual, empty by default
-    uom: 'Nos',
-    quantityInput: '1', // Default Qty: 1
-    enteredPriceInput: '', // Empty by default
-    gstPercentInput: '18', // Default GST: 18%
-    priceIncludesGst: false, // Default unchecked
-    ...overrides,
-  };
 }
 
 export default function GstItemsEditor({
@@ -44,6 +30,7 @@ export default function GstItemsEditor({
   products,
   disabled = false,
   onAddRow,
+  onQuickAddProduct,
   onUpdateRow,
   onRemoveRow,
 }: GstItemsEditorProps) {
@@ -56,24 +43,7 @@ export default function GstItemsEditor({
   }, [products, catalogueQuery]);
 
   function handleAddFromCatalogue(product: Product) {
-    const pid = product.id || (product as { _id?: string })._id || null;
-    // IMPORTANT: Never auto-fill HSN/SAC from product.hsnCode; always keep GST default 18% & unchecked
-    onAddRow(
-      createNewGstItemRow({
-        productId: pid,
-        type: product.type || 'PRODUCT',
-        description: product.name,
-        uom: product.uom || 'Nos',
-        quantityInput: '1',
-        enteredPriceInput:
-          typeof product.defaultPriceMinor === 'number' && product.defaultPriceMinor > 0
-            ? paiseToRupeeInput(product.defaultPriceMinor)
-            : '',
-        hsnSac: '',
-        gstPercentInput: '18',
-        priceIncludesGst: false,
-      })
-    );
+    onQuickAddProduct(product);
   }
 
   return (

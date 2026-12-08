@@ -157,13 +157,13 @@ describe('Phase 3 — GST Concurrency, Lock Safety & Failure Recovery', () => {
     expect(successes.length).toBeGreaterThanOrEqual(1);
     const inv = await Invoice.findById(draftId);
     expect(inv!.status).toBe('FINALIZED');
-    expect(inv!.invoiceNumber).toBe('JRE-GST-000003');
+    expect(inv!.invoiceNumber).toBe('JRE-GST-0003');
 
     const revisions = await InvoiceRevision.find({ invoiceId: draftId });
     expect(revisions).toHaveLength(1);
 
     const nextPreview = await GstNumberingService.peekNextNumber({ businessId: business._id });
-    expect(nextPreview.invoiceNumber).toBe('JRE-GST-000004');
+    expect(nextPreview.invoiceNumber).toBe('JRE-GST-0004');
   });
 
   it('2. handles 10 simultaneous finalize requests to the same draft with DIFFERENT idempotency keys', async () => {
@@ -186,12 +186,12 @@ describe('Phase 3 — GST Concurrency, Lock Safety & Failure Recovery', () => {
     expect(conflicts).toHaveLength(9);
 
     const inv = await Invoice.findById(draftId);
-    expect(inv!.invoiceNumber).toBe('JRE-GST-000003');
+    expect(inv!.invoiceNumber).toBe('JRE-GST-0003');
     const revisions = await InvoiceRevision.find({ invoiceId: draftId });
     expect(revisions).toHaveLength(1);
 
     const nextPreview = await GstNumberingService.peekNextNumber({ businessId: business._id });
-    expect(nextPreview.invoiceNumber).toBe('JRE-GST-000004');
+    expect(nextPreview.invoiceNumber).toBe('JRE-GST-0004');
   });
 
   it('3. handles 20 simultaneous finalize requests to 20 DIFFERENT drafts without duplicates or gaps', async () => {
@@ -212,8 +212,8 @@ describe('Phase 3 — GST Concurrency, Lock Safety & Failure Recovery', () => {
     expect(responses.every((r) => r.status === 200)).toBe(true);
     const numbers = responses.map((r) => r.body.data.invoice.invoiceNumber).sort();
     expect(new Set(numbers).size).toBe(20);
-    expect(numbers[0]).toBe('JRE-GST-000003');
-    expect(numbers[19]).toBe('JRE-GST-000022');
+    expect(numbers[0]).toBe('JRE-GST-0003');
+    expect(numbers[19]).toBe('JRE-GST-0022');
   });
 
   it('4. handles simultaneous finalize and delete on the same draft safely', async () => {
@@ -294,7 +294,7 @@ describe('Phase 3 — GST Concurrency, Lock Safety & Failure Recovery', () => {
     const interrupted = await Invoice.findById(draftId);
     expect(interrupted!.status).toBe('DRAFT');
     expect(interrupted!.finalizationOperation?.state).toBe('FAILED');
-    expect(interrupted!.finalizationOperation?.allocatedInvoiceNumber).toBe('JRE-GST-000003');
+    expect(interrupted!.finalizationOperation?.allocatedInvoiceNumber).toBe('JRE-GST-0003');
     expect(await Payment.countDocuments({ invoiceId: draftId, status: 'CONFIRMED' })).toBe(1);
 
     revCreateSpy.mockRestore();
@@ -308,15 +308,15 @@ describe('Phase 3 — GST Concurrency, Lock Safety & Failure Recovery', () => {
 
     expect(retryRes.status).toBe(200);
     expect(retryRes.body.data.invoice.status).toBe('FINALIZED');
-    expect(retryRes.body.data.invoice.invoiceNumber).toBe('JRE-GST-000003');
+    expect(retryRes.body.data.invoice.invoiceNumber).toBe('JRE-GST-0003');
     expect(retryRes.body.data.invoice.paymentSummary.status).toBe('PAID');
     expect(retryRes.body.data.invoice.paymentSummary.paidAmountMinor).toBe(118000);
 
     expect(await Payment.countDocuments({ invoiceId: draftId, status: 'CONFIRMED' })).toBe(1);
     expect(await InvoiceRevision.countDocuments({ invoiceId: draftId })).toBe(1);
 
-    // Verify next invoice still consumes JRE-GST-000004 (no number wasted!)
+    // Verify next invoice still consumes JRE-GST-0004 (no number wasted!)
     const nextPreview = await GstNumberingService.peekNextNumber({ businessId: business._id });
-    expect(nextPreview.invoiceNumber).toBe('JRE-GST-000004');
+    expect(nextPreview.invoiceNumber).toBe('JRE-GST-0004');
   });
 });

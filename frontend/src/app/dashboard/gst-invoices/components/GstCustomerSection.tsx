@@ -1,18 +1,18 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
-import { Edit3, Plus, Search, UserCheck, X, Check } from 'lucide-react';
+import React, { useState } from 'react';
+import { Edit3, UserCheck, X, Check } from 'lucide-react';
 import { apiClient } from '../../../../lib/api/client';
 import type { Customer } from '../../../../lib/api/types';
 import type { GstCustomerSnapshot } from '../../../../lib/api/gst-invoice.types';
 import { INDIAN_GST_STATES, getStateNameByCode, inferStateCode } from '../../../../lib/utils/indianStates';
 
 interface GstCustomerSectionProps {
-  customers: Customer[];
   selectedCustomerId: string;
   customerSnapshot: GstCustomerSnapshot;
   isIssuedOrReported: boolean;
-  onSelectCustomer: (customer: Customer) => void;
+  createModalOpen: boolean;
+  onCloseCreateModal: () => void;
   onCustomerCreated: (customer: Customer) => void;
   onCustomerUpdatedMaster: (customer: Customer) => void;
   onSnapshotChange: (snapshot: GstCustomerSnapshot) => void;
@@ -34,20 +34,18 @@ const EMPTY_NEW_CUSTOMER = {
 };
 
 export default function GstCustomerSection({
-  customers,
   selectedCustomerId,
   customerSnapshot,
   isIssuedOrReported,
-  onSelectCustomer,
+  createModalOpen,
+  onCloseCreateModal,
   onCustomerCreated,
   onCustomerUpdatedMaster,
   onSnapshotChange,
 }: GstCustomerSectionProps) {
-  const [customerSearch, setCustomerSearch] = useState('');
   const [editingBillTo, setEditingBillTo] = useState(false);
 
   // Create New Customer Modal
-  const [createModalOpen, setCreateModalOpen] = useState(false);
   const [newCustomer, setNewCustomer] = useState(EMPTY_NEW_CUSTOMER);
   const [creatingCustomer, setCreatingCustomer] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -55,17 +53,6 @@ export default function GstCustomerSection({
   // Explicit Save to Master Feedback
   const [savingMaster, setSavingMaster] = useState(false);
   const [masterFeedback, setMasterFeedback] = useState<string | null>(null);
-
-  const filteredCustomers = useMemo(() => {
-    const q = customerSearch.trim().toLowerCase();
-    if (!q) return customers;
-    return customers.filter((c) => {
-      const name = (c.name || '').toLowerCase();
-      const phone = (c.contact?.phone || '').toLowerCase();
-      const gstin = (c.taxProfile?.gstin || '').toLowerCase();
-      return name.includes(q) || phone.includes(q) || gstin.includes(q);
-    });
-  }, [customers, customerSearch]);
 
   async function handleCreateCustomerSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -106,7 +93,7 @@ export default function GstCustomerSection({
           pan: newCustomer.pan.trim().toUpperCase() || null,
         },
       });
-      setCreateModalOpen(false);
+      onCloseCreateModal();
       setNewCustomer(EMPTY_NEW_CUSTOMER);
       onCustomerCreated(created);
     } catch (err: unknown) {
@@ -152,110 +139,19 @@ export default function GstCustomerSection({
 
   const hasCustomerInfo = Boolean(selectedCustomerId || customerSnapshot.name);
 
+  if (!hasCustomerInfo && !createModalOpen) {
+    return null;
+  }
+
   return (
-    <div className="bg-surface-app border border-border-app p-5 sm:p-6 rounded-xl shadow-sm space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-light pb-3">
-        <div>
-          <h2 className="text-sm font-bold text-text-primary uppercase tracking-wide">
-            2. Customer &amp; Bill-To Details
-          </h2>
-          <p className="text-xs text-text-secondary mt-0.5">
-            Select an existing customer, add a new customer, or customize Bill-To details for this invoice only.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          disabled={isIssuedOrReported}
-          onClick={() => {
-            setCreateError(null);
-            setCreateModalOpen(true);
-          }}
-          className="px-3 py-1.5 bg-surface-2-app hover:bg-surface-app border border-border-app text-primary-700 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-        >
-          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-          <span>New Customer</span>
-        </button>
-      </div>
-
-      {/* Customer Search + Picker */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        <div>
-          <label
-            htmlFor="gst-customer-search"
-            className="block text-[10px] font-bold text-text-muted uppercase tracking-wider mb-1"
-          >
-            Filter Customers
-          </label>
-          <div className="relative">
-            <Search
-              className="w-3.5 h-3.5 text-text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              id="gst-customer-search"
-              type="text"
-              value={customerSearch}
-              onChange={(e) => setCustomerSearch(e.target.value)}
-              placeholder="Search name, phone, or GSTIN..."
-              className="w-full pl-8 pr-7 py-2 bg-surface-2-app border border-border-app rounded-lg text-xs font-medium text-text-primary focus:outline-none focus:border-border-focus"
-            />
-            {customerSearch && (
-              <button
-                type="button"
-                onClick={() => setCustomerSearch('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-text-muted hover:text-text-primary cursor-pointer"
-                aria-label="Clear customer search"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div>
-          <label
-            htmlFor="gst-customer-select"
-            className="block text-[10px] font-bold text-text-muted uppercase tracking-wider mb-1"
-          >
-            Select Customer <span className="text-danger-app">*</span>
-          </label>
-          <select
-            id="gst-customer-select"
-            disabled={isIssuedOrReported}
-            value={selectedCustomerId}
-            onChange={(e) => {
-              const cid = e.target.value;
-              const match = customers.find((c) => (c.id || (c as { _id?: string })._id) === cid);
-              if (match) {
-                setMasterFeedback(null);
-                onSelectCustomer(match);
-              }
-            }}
-            className="w-full px-3 py-2 bg-surface-app border border-border-app rounded-lg text-sm font-semibold text-text-primary focus:outline-none focus:border-border-focus cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-          >
-            <option value="">-- Choose Customer --</option>
-            {filteredCustomers.map((c) => {
-              const cid = c.id || (c as { _id?: string })._id || '';
-              const extra = c.taxProfile?.gstin || c.contact?.phone;
-              return (
-                <option key={cid} value={cid}>
-                  {c.name} {extra ? `(${extra})` : ''}
-                </option>
-              );
-            })}
-          </select>
-        </div>
-      </div>
-
-      {/* Selected Bill-To Card & Invoice-Specific Edit Toggle */}
+    <>
       {hasCustomerInfo && (
-        <div className="bg-surface-2-app/50 border border-border-app rounded-xl p-4 space-y-3">
+        <div className="bg-surface-app border border-border-app px-5 py-4 rounded-xl shadow-sm space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="space-y-0.5 text-xs">
               <div className="flex items-center gap-1.5 font-bold text-text-primary text-sm">
                 <UserCheck className="w-4 h-4 text-primary-700 shrink-0" aria-hidden="true" />
-                <span>{customerSnapshot.name || 'Customer'}</span>
+                <span>Bill-To: {customerSnapshot.name || 'Customer'}</span>
               </div>
               <p className="text-text-secondary">
                 {[
@@ -270,7 +166,7 @@ export default function GstCustomerSection({
                   .join(', ') || 'No billing address set'}
               </p>
               <p className="text-text-secondary font-mono text-[11px]">
-                GSTIN: {customerSnapshot.taxProfile?.gstin || 'Unregistered / Not Set'}
+                {customerSnapshot.taxProfile?.gstin ? `GSTIN: ${customerSnapshot.taxProfile.gstin}` : 'No GSTIN'}
                 {customerSnapshot.contact?.phone ? ` · Ph: ${customerSnapshot.contact.phone}` : ''}
                 {customerSnapshot.contact?.email ? ` · ${customerSnapshot.contact.email}` : ''}
               </p>
@@ -280,7 +176,7 @@ export default function GstCustomerSection({
               <button
                 type="button"
                 onClick={() => setEditingBillTo((prev) => !prev)}
-                className="px-3 py-1.5 bg-surface-app hover:bg-surface-2-app border border-border-app rounded-lg text-xs font-semibold text-text-primary inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-1.5 bg-surface-2-app hover:bg-surface-app border border-border-app rounded-lg text-xs font-semibold text-text-primary inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>{editingBillTo ? 'Done Editing Bill-To' : 'Edit Bill-To Snapshot'}</span>
@@ -474,7 +370,7 @@ export default function GstCustomerSection({
               <h3 className="text-base font-bold text-text-primary">Add New Customer</h3>
               <button
                 type="button"
-                onClick={() => setCreateModalOpen(false)}
+                onClick={onCloseCreateModal}
                 className="text-text-muted hover:text-text-primary cursor-pointer"
                 aria-label="Close customer modal"
               >
@@ -592,7 +488,7 @@ export default function GstCustomerSection({
               <div className="flex justify-end gap-2 pt-3 border-t border-border-light">
                 <button
                   type="button"
-                  onClick={() => setCreateModalOpen(false)}
+                  onClick={onCloseCreateModal}
                   className="px-4 py-2 bg-surface-2-app border border-border-app rounded-lg text-xs font-semibold text-text-primary cursor-pointer"
                 >
                   Cancel
@@ -610,6 +506,6 @@ export default function GstCustomerSection({
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

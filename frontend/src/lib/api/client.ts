@@ -12,11 +12,38 @@ import type {
   GstPaymentRecord,
   GstPaymentStatus,
   GstPreviewDto,
+  GstRetryPdfResponse,
+  GstShareLinkResponse,
+  GstWorkspaceContextResponse,
   RecordGstPaymentPayload,
   UpdateGstInvoicePayload,
   UpdateGstSeriesPayload,
   UpdateGstSeriesResponse,
 } from './gst-invoice.types';
+
+export function extractFilenameFromDisposition(
+  contentDisposition: string | null,
+  fallbackFilename: string
+): string {
+  if (!contentDisposition) return fallbackFilename;
+  const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf8Match && utf8Match[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ''));
+    } catch {
+      return utf8Match[1].trim().replace(/^"|"$/g, '');
+    }
+  }
+  const quotedMatch = contentDisposition.match(/filename="([^"]+)"/i);
+  if (quotedMatch && quotedMatch[1]) {
+    return quotedMatch[1].trim();
+  }
+  const plainMatch = contentDisposition.match(/filename=([^;]+)/i);
+  if (plainMatch && plainMatch[1]) {
+    return plainMatch[1].trim();
+  }
+  return fallbackFilename;
+}
 
 export interface GstRequestOptions {
   signal?: AbortSignal;
@@ -174,19 +201,25 @@ class ApiClient {
   }
 
   // Customers Module API calls
-  public async listCustomers(params: {
-    page?: number;
-    limit?: number;
-    search?: string;
-    active?: boolean;
-  }): Promise<CustomerListResponse> {
+  public async listCustomers(
+    params: {
+      page?: number;
+      limit?: number;
+      search?: string;
+      active?: boolean;
+    },
+    options?: GstRequestOptions
+  ): Promise<CustomerListResponse> {
     const query = new URLSearchParams();
     if (params.page) query.append('page', params.page.toString());
     if (params.limit) query.append('limit', params.limit.toString());
     if (params.search) query.append('search', params.search);
     if (params.active !== undefined) query.append('active', params.active.toString());
 
-    return this.get<CustomerListResponse>(`/customers?${query.toString()}`);
+    return this.get<CustomerListResponse>(
+      `/customers?${query.toString()}`,
+      this.buildRequestOptions(options)
+    );
   }
 
   public async getCustomer(customerId: string): Promise<Customer> {
@@ -210,13 +243,16 @@ class ApiClient {
   }
 
   // Products/Services Module API calls
-  public async listProducts(params: {
-    page?: number;
-    limit?: number;
-    search?: string;
-    type?: 'SERVICE' | 'PRODUCT';
-    active?: boolean;
-  }): Promise<ProductListResponse> {
+  public async listProducts(
+    params: {
+      page?: number;
+      limit?: number;
+      search?: string;
+      type?: 'SERVICE' | 'PRODUCT';
+      active?: boolean;
+    },
+    options?: GstRequestOptions
+  ): Promise<ProductListResponse> {
     const query = new URLSearchParams();
     if (params.page) query.append('page', params.page.toString());
     if (params.limit) query.append('limit', params.limit.toString());
@@ -224,7 +260,10 @@ class ApiClient {
     if (params.type) query.append('type', params.type);
     if (params.active !== undefined) query.append('active', params.active.toString());
 
-    return this.get<ProductListResponse>(`/products?${query.toString()}`);
+    return this.get<ProductListResponse>(
+      `/products?${query.toString()}`,
+      this.buildRequestOptions(options)
+    );
   }
 
   public async getProduct(productId: string): Promise<Product> {
@@ -248,9 +287,15 @@ class ApiClient {
   }
 
   // Assets Module API calls
-  public async listAssets(type?: 'LOGO' | 'STAMP' | 'SIGNATURE' | 'OTHER'): Promise<Asset[]> {
+  public async listAssets(
+    type?: 'LOGO' | 'STAMP' | 'SIGNATURE' | 'OTHER',
+    options?: GstRequestOptions
+  ): Promise<Asset[]> {
     const query = type ? `?type=${type}` : '';
-    const data = await this.get<{ assets: Asset[] }>(`/assets${query}`);
+    const data = await this.get<{ assets: Asset[] }>(
+      `/assets${query}`,
+      this.buildRequestOptions(options)
+    );
     return data.assets;
   }
 
@@ -269,6 +314,19 @@ class ApiClient {
 
   public async deactivateAsset(assetId: string): Promise<Asset> {
     const data = await this.patch<{ asset: Asset }>(`/assets/${assetId}/deactivate`, {});
+    return data.asset;
+  }
+
+  public async updateAssetSignatureMode(
+    assetId: string,
+    includesSignature: boolean,
+    options?: GstRequestOptions
+  ): Promise<Asset> {
+    const data = await this.patch<{ asset: Asset }>(
+      `/assets/${assetId}/signature-mode`,
+      { includesSignature },
+      this.buildRequestOptions(options)
+    );
     return data.asset;
   }
 
@@ -367,12 +425,18 @@ class ApiClient {
   }
 
   // Payment Accounts API calls
-  public async listPaymentAccounts(params?: { active?: boolean; type?: string }): Promise<PaymentAccount[]> {
+  public async listPaymentAccounts(
+    params?: { active?: boolean; type?: string },
+    options?: GstRequestOptions
+  ): Promise<PaymentAccount[]> {
     const query = new URLSearchParams();
     if (params?.active !== undefined) query.append('active', String(params.active));
     if (params?.type) query.append('type', params.type);
     const queryString = query.toString();
-    const res = await this.get<{ accounts: PaymentAccount[] }>(`/payment-accounts${queryString ? `?${queryString}` : ''}`);
+    const res = await this.get<{ accounts: PaymentAccount[] }>(
+      `/payment-accounts${queryString ? `?${queryString}` : ''}`,
+      this.buildRequestOptions(options)
+    );
     return res.accounts;
   }
 
@@ -603,6 +667,26 @@ class ApiClient {
     return this.get<GstNextNumberResponse>('/gst-invoices/number/next', this.buildRequestOptions(options));
   }
 
+  public async checkGstInvoiceNumberAvailability(
+    invoiceNumber: string,
+    excludeInvoiceId?: string,
+    options?: GstRequestOptions
+  ): Promise<{ invoiceNumber: string; available: boolean }> {
+    const query = new URLSearchParams({ invoiceNumber });
+    if (excludeInvoiceId) query.append('excludeInvoiceId', excludeInvoiceId);
+    return this.get<{ invoiceNumber: string; available: boolean }>(
+      `/gst-invoices/number/check?${query.toString()}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstWorkspaceContext(options?: GstRequestOptions): Promise<GstWorkspaceContextResponse> {
+    return this.get<GstWorkspaceContextResponse>(
+      '/gst-invoices/workspace-context',
+      this.buildRequestOptions(options)
+    );
+  }
+
   public async updateGstSeries(
     payload: UpdateGstSeriesPayload,
     options?: GstRequestOptions
@@ -788,6 +872,131 @@ class ApiClient {
       `/gst-invoices/${invoiceId}/payments/proof`,
       formData,
       this.buildRequestOptions(options)
+    );
+  }
+
+  private async fetchBinaryResource(
+    endpoint: string,
+    fallbackFilename: string,
+    options?: GstRequestOptions
+  ): Promise<{ blob: Blob; filename: string; contentType: string }> {
+    const url = `${BASE_URL}${endpoint}`;
+    const requestInit = this.buildRequestOptions(options);
+    const headers: Record<string, string> = {
+      ...(requestInit.headers as Record<string, string> | undefined),
+    };
+
+    if (typeof window !== 'undefined' && !headers['x-business-id']) {
+      const storedBusinessId = localStorage.getItem('x-business-id');
+      if (storedBusinessId) {
+        headers['x-business-id'] = storedBusinessId;
+      }
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        credentials: 'include',
+        signal: requestInit.signal,
+        headers,
+      });
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw err;
+      }
+      throw new ApiError('Unable to reach server to download GST document', 'NETWORK_ERROR', 0);
+    }
+
+    if (!response.ok) {
+      let message = `Failed to download GST document (Status: ${response.status})`;
+      let code = 'DOWNLOAD_FAILED';
+      let details: Record<string, unknown> = {};
+      try {
+        const parsed = (await response.json()) as {
+          error?: { message?: string; code?: string; details?: Record<string, unknown> };
+        };
+        if (parsed?.error?.message) message = parsed.error.message;
+        if (parsed?.error?.code) code = parsed.error.code;
+        if (parsed?.error?.details) details = parsed.error.details;
+      } catch {
+        // Non-JSON error response
+      }
+      throw new ApiError(message, code, response.status, details);
+    }
+
+    const blob = await response.blob();
+    if (!blob || blob.size === 0) {
+      throw new ApiError('Server returned an empty document file', 'EMPTY_DOCUMENT', 502);
+    }
+
+    const filename = extractFilenameFromDisposition(
+      response.headers.get('content-disposition'),
+      fallbackFilename
+    );
+    const contentType = response.headers.get('content-type') || blob.type || 'application/pdf';
+    return { blob, filename, contentType };
+  }
+
+  public async downloadGstPdfBlob(
+    invoiceId: string,
+    options?: GstRequestOptions & { format?: 'pdf' | 'png'; disposition?: 'attachment' | 'inline' }
+  ): Promise<{ blob: Blob; filename: string; contentType: string }> {
+    const format = options?.format || 'pdf';
+    const disposition = options?.disposition || 'attachment';
+    const fallbackName = `gst-invoice-${invoiceId}.${format}`;
+    return this.fetchBinaryResource(
+      `/gst-invoices/${invoiceId}/download?format=${format}&disposition=${disposition}`,
+      fallbackName,
+      options
+    );
+  }
+
+  public async retryGstPdf(
+    invoiceId: string,
+    options?: GstRequestOptions
+  ): Promise<GstRetryPdfResponse> {
+    return this.post<GstRetryPdfResponse>(
+      `/gst-invoices/${invoiceId}/documents/pdf/retry`,
+      {},
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async createGstShareLink(
+    invoiceId: string,
+    expiresAt?: string | null,
+    options?: GstRequestOptions
+  ): Promise<GstShareLinkResponse> {
+    const effectiveOptions: GstRequestOptions = {
+      ...options,
+      idempotencyKey: options?.idempotencyKey || createOperationIdempotencyKey('gst-share', invoiceId),
+    };
+    return this.post<GstShareLinkResponse>(
+      `/gst-invoices/${invoiceId}/share`,
+      expiresAt ? { expiresAt } : {},
+      this.buildRequestOptions(effectiveOptions)
+    );
+  }
+
+  public async disableGstShareLink(
+    invoiceId: string,
+    options?: GstRequestOptions
+  ): Promise<{ message: string }> {
+    return this.post<{ message: string }>(
+      `/gst-invoices/${invoiceId}/share/disable`,
+      {},
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async downloadPublicInvoicePdfBlob(
+    token: string,
+    disposition: 'inline' | 'attachment' = 'inline'
+  ): Promise<{ blob: Blob; filename: string; contentType: string }> {
+    return this.fetchBinaryResource(
+      `/public/invoices/${encodeURIComponent(token)}/pdf?disposition=${disposition}`,
+      'gst-tax-invoice.pdf'
     );
   }
 

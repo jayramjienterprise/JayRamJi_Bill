@@ -4,6 +4,7 @@ import { Invoice } from '../../database/models/Invoice';
 import { Asset } from '../../database/models/Asset';
 import { AppError } from '../../middleware/errorHandler';
 import { DocumentGenerationService } from '../../services/DocumentGenerationService';
+import { GstInvoiceService } from '../gst-invoice/gst-invoice.service';
 
 async function resolveInvoiceAssets(invoice: any) {
   let assetData = invoice.assetSnapshot;
@@ -91,13 +92,12 @@ export async function getPublicInvoice(req: Request, res: Response, next: NextFu
     }
 
     if (invoice.invoiceType === 'GST') {
-      return next(
-        new AppError(
-          'GST invoice public sharing is not enabled yet',
-          400,
-          'INVALID_INVOICE_TYPE'
-        )
-      );
+      const gstPublicData = await GstInvoiceService.getPublicGstInvoiceData(token);
+      res.status(200).json({
+        success: true,
+        data: gstPublicData,
+      });
+      return;
     }
 
     const assetData = await resolveInvoiceAssets(invoice);
@@ -152,13 +152,13 @@ export async function downloadPublicInvoicePdf(req: Request, res: Response, next
     }
 
     if (invoice.invoiceType === 'GST') {
-      return next(
-        new AppError(
-          'GST invoice PDF rendering is not enabled yet',
-          400,
-          'INVALID_INVOICE_TYPE'
-        )
-      );
+      const artifact = await GstInvoiceService.downloadPublicGstPdf(token);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="${artifact.filename}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(artifact.pdfBuffer);
+      return;
     }
 
     const assetData = await resolveInvoiceAssets(invoice);
@@ -196,13 +196,13 @@ export async function downloadPublicInvoicePng(req: Request, res: Response, next
     }
 
     if (invoice.invoiceType === 'GST') {
-      return next(
-        new AppError(
-          'GST invoice image rendering is not enabled yet',
-          400,
-          'INVALID_INVOICE_TYPE'
-        )
-      );
+      const { pngBuffer, filename } = await GstInvoiceService.downloadPublicGstPng(token);
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(pngBuffer);
+      return;
     }
 
     const assetData = await resolveInvoiceAssets(invoice);

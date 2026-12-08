@@ -8,15 +8,20 @@ import {
   cancelGstInvoice,
   createGstInvoiceDraft,
   deleteGstInvoiceDraft,
+  disableGstShareLink,
+  downloadGstInvoiceFile,
+  enableGstShareLink,
   finalizeGstInvoice,
   getGstInvoice,
   getGstInvoicePreview,
   getGstInvoiceRevisions,
+  getGstWorkspaceContext,
   getNextGstInvoiceNumber,
-  gstDocumentNotImplemented,
+  checkGstInvoiceNumber,
   listGstInvoices,
   listGstPayments,
   recordGstPayment,
+  retryGstPdfGeneration,
   reverseGstPayment,
   updateGstInvoice,
   uploadGstPaymentProof,
@@ -25,11 +30,13 @@ import {
   calculateGstPreviewSchema,
   cancelGstInvoiceSchema,
   createGstInvoiceSchema,
+  downloadGstInvoiceSchema,
   finalizeGstInvoiceSchema,
   idParamSchema,
   listGstInvoicesSchema,
   recordGstPaymentSchema,
   reverseGstPaymentSchema,
+  shareGstInvoiceSchema,
   updateGstInvoiceSchema,
 } from './gst-invoice.validation';
 
@@ -40,6 +47,8 @@ router.use(authenticate);
 router.use(requireBusiness);
 
 router.get('/number/next', getNextGstInvoiceNumber);
+router.get('/number/check', checkGstInvoiceNumber);
+router.get('/workspace-context', getGstWorkspaceContext);
 router.post('/calculate', validateRequest(calculateGstPreviewSchema), calculateGstPreview);
 
 router.post('/', idempotency, validateRequest(createGstInvoiceSchema), createGstInvoiceDraft);
@@ -53,9 +62,12 @@ router.delete('/:id', validateRequest(idParamSchema), deleteGstInvoiceDraft);
 router.post('/:id/finalize', idempotency, validateRequest(finalizeGstInvoiceSchema), finalizeGstInvoice);
 router.post('/:id/cancel', validateRequest(cancelGstInvoiceSchema), cancelGstInvoice);
 
-// Explicitly deferred to Phase 6
-router.get('/:id/download', validateRequest(idParamSchema), gstDocumentNotImplemented);
-router.post('/:id/share', validateRequest(idParamSchema), gstDocumentNotImplemented);
+// Phase 6: PDF download, retry, and public share management
+router.get('/:id/download', validateRequest(downloadGstInvoiceSchema), downloadGstInvoiceFile);
+router.post('/:id/documents/pdf/retry', validateRequest(idParamSchema), retryGstPdfGeneration);
+router.post('/:id/share', idempotency, validateRequest(shareGstInvoiceSchema), enableGstShareLink);
+router.post('/:id/share/disable', validateRequest(idParamSchema), disableGstShareLink);
+router.delete('/:id/share', validateRequest(idParamSchema), disableGstShareLink);
 
 // Payment routes
 router.get('/:id/payments', validateRequest(idParamSchema), listGstPayments);

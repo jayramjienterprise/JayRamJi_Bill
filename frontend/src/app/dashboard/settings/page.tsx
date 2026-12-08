@@ -125,7 +125,7 @@ export default function SettingsPage() {
         setGstSeriesForm({
           gstPrefix: b.invoiceSettings?.gstPrefix || nextNumRes.prefix || 'JRE 2627',
           nextNumberInput: String(nextNumRes.sequenceNumber || 3),
-          padLength: nextNumRes.padLength || b.invoiceSettings?.gstNumberPadding || 4,
+          padLength: 4,
           currentNextNumberPreview: nextNumRes.nextNumber || '',
           isInitialized: nextNumRes.isInitialized,
         });
@@ -133,7 +133,7 @@ export default function SettingsPage() {
         setGstSeriesForm((prev) => ({
           ...prev,
           gstPrefix: b.invoiceSettings?.gstPrefix || prev.gstPrefix,
-          padLength: b.invoiceSettings?.gstNumberPadding || 4,
+          padLength: 4,
         }));
       }
     } catch (err: any) {
@@ -812,7 +812,7 @@ export default function SettingsPage() {
                   type="number"
                   required
                   min={1}
-                  max={999999}
+                  max={9999}
                   value={gstSeriesForm.nextNumberInput}
                   onChange={(e) =>
                     setGstSeriesForm({
@@ -843,8 +843,6 @@ export default function SettingsPage() {
                   className="w-full px-3 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-text-primary focus:outline-none cursor-pointer"
                 >
                   <option value={4}>4 digits (0003)</option>
-                  <option value={5}>5 digits (00003)</option>
-                  <option value={6}>6 digits (000003)</option>
                 </select>
               </div>
             </div>

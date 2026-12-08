@@ -15,7 +15,7 @@ const InvoiceSequenceSchema = new Schema<IInvoiceSequence>(
     key: { type: String, required: true, default: 'INVOICE' },
     prefix: { type: String, required: true },
     nextNumber: { type: Number, required: true, default: 1 },
-    padLength: { type: Number, default: 6, min: 4, max: 6 },
+    padLength: { type: Number, default: 4, min: 4, max: 4 },
   },
   { timestamps: { createdAt: false, updatedAt: true } }
 );

@@ -47,6 +47,10 @@ export interface IBusiness extends Document {
   paymentSettings: {
     defaultPaymentStatus: 'UNPAID';
   };
+  gstSeriesLock?: {
+    operationId?: string | null;
+    lockExpiresAt?: Date | null;
+  } | null;
   status: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED';
   createdAt: Date;
   updatedAt: Date;
@@ -104,9 +108,9 @@ const BusinessSchema = new Schema<IBusiness>(
       },
       gstNumberPadding: {
         type: Number,
-        default: 6,
+        default: 4,
         min: 4,
-        max: 6,
+        max: 4,
       },
       defaultCurrency: { type: String, required: true, default: 'INR', enum: ['INR'] },
       defaultPaymentTerms: { type: String, default: null },
@@ -121,6 +125,10 @@ const BusinessSchema = new Schema<IBusiness>(
     },
     paymentSettings: {
       defaultPaymentStatus: { type: String, required: true, default: 'UNPAID', enum: ['UNPAID'] },
+    },
+    gstSeriesLock: {
+      operationId: { type: String, default: null },
+      lockExpiresAt: { type: Date, default: null },
     },
     status: {
       type: String,
