@@ -836,12 +836,17 @@ function GstInvoiceDetailContent() {
       {/* Payments Section */}
       <GstPaymentHistory
         invoiceId={id}
+        invoiceNumber={invoice.invoiceNumber}
         invoiceStatus={invoice.status}
         payments={detailState.payments}
         businessId={activeBusinessId}
         onRecordPayment={isFinalized ? () => setPaymentModalOpen(true) : undefined}
         onPaymentReversed={() => {
           setActionSuccess('Payment reversed and invoice balance updated.');
+          refreshData();
+        }}
+        onProofAttached={() => {
+          setActionSuccess('Payment proof attached successfully.');
           refreshData();
         }}
       />

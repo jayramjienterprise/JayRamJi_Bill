@@ -56,6 +56,11 @@ describe('Phase 4 — Purchase Scanner Draft Confirmation Integration', () => {
     if (mongoose.connection.readyState === 0) {
       await mongoose.connect(env.MONGODB_URI);
     }
+    await Promise.all([
+      PurchaseReceipt.syncIndexes(),
+      InventoryTransaction.syncIndexes(),
+      PurchaseDraft.syncIndexes(),
+    ]);
   });
 
   beforeEach(async () => {
@@ -440,7 +445,7 @@ describe('Phase 4 — Purchase Scanner Draft Confirmation Integration', () => {
       .set('x-business-id', businessA._id.toString())
       .send({});
 
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(404);
     expect(res.body.error.code).toBe('VENDOR_NOT_FOUND');
   });
 

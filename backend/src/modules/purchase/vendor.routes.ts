@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { authenticate, requireBusiness } from '../../middleware/auth';
+import { authenticate, requireBusiness, requireRole } from '../../middleware/auth';
 import {
   listVendors,
   getVendor,
@@ -17,8 +17,8 @@ router.use(requireBusiness);
 router.get('/', listVendors);
 router.get('/:vendorId', getVendor);
 router.get('/:vendorId/payments', listVendorPayments);
-router.post('/', createVendor);
-router.patch('/:vendorId', updateVendor);
-router.patch('/:vendorId/toggle-status', toggleVendorStatus);
+router.post('/', requireRole(['OWNER', 'ADMIN']), createVendor);
+router.patch('/:vendorId', requireRole(['OWNER', 'ADMIN']), updateVendor);
+router.patch('/:vendorId/toggle-status', requireRole(['OWNER', 'ADMIN']), toggleVendorStatus);
 
 export default router;

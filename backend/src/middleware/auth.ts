@@ -21,6 +21,10 @@ declare global {
 interface DecodedToken {
   userId: string;
   email: string;
+  tokenVersion?: number;
+  iat?: number;
+  iss?: string;
+  aud?: string;
 }
 
 /**
@@ -42,7 +46,21 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
 
     let decoded: DecodedToken;
     try {
-      decoded = jwt.verify(token, env.JWT_SECRET) as DecodedToken;
+      const verifyOptions: jwt.VerifyOptions = {
+        algorithms: ['HS256'],
+      };
+      if (env.NODE_ENV !== 'test') {
+        verifyOptions.issuer = env.JWT_ISSUER;
+        verifyOptions.audience = env.JWT_AUDIENCE;
+      }
+      decoded = jwt.verify(token, env.JWT_SECRET, verifyOptions) as DecodedToken;
+
+      if (decoded.iss !== undefined && decoded.iss !== env.JWT_ISSUER) {
+        return next(new AppError('Session token issuer is invalid', 401, 'UNAUTHORIZED'));
+      }
+      if (decoded.aud !== undefined && decoded.aud !== env.JWT_AUDIENCE) {
+        return next(new AppError('Session token audience is invalid', 401, 'UNAUTHORIZED'));
+      }
     } catch (err) {
       return next(new AppError('Session token is invalid or expired', 401, 'UNAUTHORIZED'));
     }
@@ -54,6 +72,17 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
 
     if (user.status !== 'ACTIVE') {
       return next(new AppError('This user account has been suspended', 403, 'FORBIDDEN'));
+    }
+
+    if ((decoded.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
+      return next(new AppError('Session has been invalidated. Please sign in again.', 401, 'SESSION_INVALIDATED'));
+    }
+
+    if (user.passwordChangedAt && decoded.iat) {
+      const changedAtSeconds = Math.floor(user.passwordChangedAt.getTime() / 1000);
+      if (decoded.iat < changedAtSeconds) {
+        return next(new AppError('Session invalidated after password change. Please sign in again.', 401, 'SESSION_INVALIDATED'));
+      }
     }
 
     req.user = user;

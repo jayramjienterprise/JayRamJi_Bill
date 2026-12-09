@@ -2,11 +2,23 @@
 
 import React, { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import Link from 'next/link';
-import { AlertCircle, ChevronRight, Plus, RefreshCw, X } from 'lucide-react';
+import {
+  AlertCircle,
+  BarChart3,
+  ChevronRight,
+  Clock,
+  FileText,
+  IndianRupee,
+  Plus,
+  Receipt,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import { useDashboard } from '../layout';
 import { apiClient, ApiError } from '../../../lib/api/client';
 import type { Customer } from '../../../lib/api/types';
-import type { GstInvoice } from '../../../lib/api/gst-invoice.types';
+import type { GstInvoice, GstInvoiceListSummary } from '../../../lib/api/gst-invoice.types';
+import { formatInrFromMinor } from '../../../lib/utils/gstFormat';
 import GstInvoiceFilters, { type GstFilterValues } from './components/GstInvoiceFilters';
 import GstInvoiceTable from './components/GstInvoiceTable';
 import GstInvoiceSkeleton from './components/GstInvoiceSkeleton';
@@ -33,6 +45,7 @@ const DEFAULT_FILTERS: GstFilterValues = {
 interface FetchState {
   businessId: string | null;
   invoices: GstInvoice[];
+  summary: GstInvoiceListSummary | null;
   totalPages: number;
   totalItems: number;
   loading: boolean;
@@ -49,6 +62,7 @@ type FetchAction =
       type: 'SUCCESS';
       businessId: string;
       invoices: GstInvoice[];
+      summary: GstInvoiceListSummary | null;
       totalPages: number;
       totalItems: number;
     }
@@ -64,6 +78,7 @@ function fetchReducer(state: FetchState, action: FetchAction): FetchState {
         ...state,
         businessId: action.businessId,
         invoices: sameWorkspace ? state.invoices : [],
+        summary: sameWorkspace ? state.summary : null,
         totalPages: sameWorkspace ? state.totalPages : 1,
         totalItems: sameWorkspace ? state.totalItems : 0,
         loading: !keepVisible,
@@ -75,6 +90,7 @@ function fetchReducer(state: FetchState, action: FetchAction): FetchState {
       return {
         businessId: action.businessId,
         invoices: action.invoices,
+        summary: action.summary,
         totalPages: Math.max(1, action.totalPages),
         totalItems: action.totalItems,
         loading: false,
@@ -85,6 +101,7 @@ function fetchReducer(state: FetchState, action: FetchAction): FetchState {
       return {
         businessId: action.businessId,
         invoices: [],
+        summary: null,
         totalPages: 1,
         totalItems: 0,
         loading: false,
@@ -98,6 +115,7 @@ function fetchReducer(state: FetchState, action: FetchAction): FetchState {
       return {
         businessId: action.businessId,
         invoices: [],
+        summary: null,
         totalPages: 1,
         totalItems: 0,
         loading: false,
@@ -112,6 +130,7 @@ function fetchReducer(state: FetchState, action: FetchAction): FetchState {
 const INITIAL_FETCH_STATE: FetchState = {
   businessId: null,
   invoices: [],
+  summary: null,
   totalPages: 1,
   totalItems: 0,
   loading: true,
@@ -245,6 +264,7 @@ export default function GstInvoicesPage() {
           type: 'SUCCESS',
           businessId: activeBusinessId,
           invoices: list,
+          summary: res.summary ?? null,
           totalPages: pagination.totalPages || 1,
           totalItems: pagination.total || 0,
         });
@@ -306,6 +326,7 @@ export default function GstInvoicesPage() {
   // Never show stale rows/customers from a previously selected business workspace
   const workspaceReady = state.businessId === activeBusinessId;
   const visibleInvoices = workspaceReady ? state.invoices : [];
+  const visibleSummary = workspaceReady ? state.summary : null;
   const visibleTotalItems = workspaceReady ? state.totalItems : 0;
   const visibleTotalPages = workspaceReady ? state.totalPages : 1;
   const visibleError = workspaceReady ? state.error : null;
@@ -415,6 +436,14 @@ export default function GstInvoicesPage() {
             </button>
 
             <Link
+              href="/dashboard/analytics?scope=GST"
+              className="px-3 py-2 bg-surface-app hover:bg-surface-2-app border border-border-app text-text-secondary hover:text-text-primary rounded-lg text-xs font-semibold transition inline-flex items-center gap-1.5"
+            >
+              <BarChart3 className="w-3.5 h-3.5 text-primary-700" aria-hidden="true" />
+              <span>View GST Analytics</span>
+            </Link>
+
+            <Link
               href="/dashboard/gst-invoices/create"
               className="px-4 py-2 bg-primary-700 hover:bg-primary-800 text-white rounded-lg text-sm font-semibold shadow-sm transition inline-flex items-center gap-1.5 cursor-pointer"
             >
@@ -425,21 +454,67 @@ export default function GstInvoicesPage() {
         </div>
       </div>
 
-      {/* Record Count Metadata Bar (No client-fabricated financial KPIs; analytics deferred to Phase 8) */}
-      <div className="bg-surface-app border border-border-app rounded-xl px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-2 text-text-secondary">
-          <span className="font-semibold text-text-primary">
-            {isInitialOrWorkspaceLoading && visibleInvoices.length === 0
-              ? 'Loading records…'
-              : `${visibleTotalItems} matching GST ${visibleTotalItems === 1 ? 'invoice' : 'invoices'}`}
-          </span>
-          {activeBusiness && (
-            <span className="text-text-muted">· Workspace: {activeBusiness.name}</span>
-          )}
+      {/* Server-Aggregated GST Summary Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-surface-app border border-border-app rounded-xl p-4 shadow-xs">
+          <div className="flex items-center justify-between text-xs text-text-secondary font-medium">
+            <span>Total GST Invoices</span>
+            <FileText className="w-4 h-4 text-primary-700" aria-hidden="true" />
+          </div>
+          <p className="text-xl font-bold text-text-primary mt-1.5 tabular-nums">
+            {isInitialOrWorkspaceLoading && !visibleSummary
+              ? '—'
+              : `${visibleSummary?.totalInvoices ?? visibleTotalItems}`}
+          </p>
+          <p className="text-[11px] text-text-muted mt-1">
+            {visibleSummary
+              ? `${visibleSummary.eligibleFinalizedCount} Finalized · ${visibleSummary.draftCount} Draft · ${visibleSummary.cancelledCount} Cancelled`
+              : activeBusiness?.name || 'Matching records'}
+          </p>
         </div>
-        <span className="text-[11px] text-text-muted">
-          Business-wide GST tax &amp; revenue analytics scheduled for Phase 8
-        </span>
+
+        <div className="bg-surface-app border border-border-app rounded-xl p-4 shadow-xs">
+          <div className="flex items-center justify-between text-xs text-text-secondary font-medium">
+            <span>Total Invoice Value</span>
+            <IndianRupee className="w-4 h-4 text-emerald-700" aria-hidden="true" />
+          </div>
+          <p className="text-xl font-bold text-text-primary mt-1.5 tabular-nums">
+            {isInitialOrWorkspaceLoading && !visibleSummary
+              ? '—'
+              : formatInrFromMinor(visibleSummary?.totalInvoiceValueMinor ?? 0)}
+          </p>
+          <p className="text-[11px] text-text-muted mt-1">Finalized invoices only</p>
+        </div>
+
+        <div className="bg-surface-app border border-border-app rounded-xl p-4 shadow-xs">
+          <div className="flex items-center justify-between text-xs text-text-secondary font-medium">
+            <span>Total GST Charged</span>
+            <Receipt className="w-4 h-4 text-blue-700" aria-hidden="true" />
+          </div>
+          <p className="text-xl font-bold text-text-primary mt-1.5 tabular-nums">
+            {isInitialOrWorkspaceLoading && !visibleSummary
+              ? '—'
+              : formatInrFromMinor(visibleSummary?.totalGstChargedMinor ?? 0)}
+          </p>
+          <p className="text-[11px] text-text-muted mt-1">CGST + SGST + IGST</p>
+        </div>
+
+        <div className="bg-surface-app border border-border-app rounded-xl p-4 shadow-xs">
+          <div className="flex items-center justify-between text-xs text-text-secondary font-medium">
+            <span>Outstanding Amount</span>
+            <Clock className="w-4 h-4 text-amber-700" aria-hidden="true" />
+          </div>
+          <p className="text-xl font-bold text-amber-700 mt-1.5 tabular-nums">
+            {isInitialOrWorkspaceLoading && !visibleSummary
+              ? '—'
+              : formatInrFromMinor(visibleSummary?.outstandingAmountMinor ?? 0)}
+          </p>
+          <p className="text-[11px] text-text-muted mt-1">
+            {visibleSummary && visibleSummary.excessPaidMinor > 0
+              ? `Excess paid: ${formatInrFromMinor(visibleSummary.excessPaidMinor)}`
+              : 'Balance receivable on filtered finalized bills'}
+          </p>
+        </div>
       </div>
 
       {/* Filter & Search Panel */}

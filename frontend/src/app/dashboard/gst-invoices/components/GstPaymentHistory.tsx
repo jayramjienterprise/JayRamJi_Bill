@@ -9,24 +9,28 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Upload,
   X,
 } from 'lucide-react';
-import { apiClient } from '../../../../lib/api/client';
+import { apiClient, createOperationIdempotencyKey } from '../../../../lib/api/client';
 import type { PaymentProof } from '../../../../lib/api/types';
 import type {
   GstInvoiceStatus,
   GstPaymentRecord,
 } from '../../../../lib/api/gst-invoice.types';
 import { formatGstDate, formatInrFromMinor } from '../../../../lib/utils/gstFormat';
+import PaymentProofUploader from '../../invoices/components/PaymentProofUploader';
 
 interface GstPaymentHistoryProps {
   invoiceId: string;
+  invoiceNumber?: string | null;
   invoiceStatus: GstInvoiceStatus;
   payments: GstPaymentRecord[];
   businessId: string;
   loading?: boolean;
   onRecordPayment?: () => void;
   onPaymentReversed: () => Promise<void> | void;
+  onProofAttached?: () => Promise<void> | void;
 }
 
 const METHOD_LABELS: Record<string, string> = {
@@ -39,18 +43,51 @@ const METHOD_LABELS: Record<string, string> = {
 
 export default function GstPaymentHistory({
   invoiceId,
+  invoiceNumber,
   invoiceStatus,
   payments,
   businessId,
   loading = false,
   onRecordPayment,
   onPaymentReversed,
+  onProofAttached,
 }: GstPaymentHistoryProps) {
   const [reverseTarget, setReverseTarget] = useState<GstPaymentRecord | null>(null);
   const [reverseReason, setReverseReason] = useState('');
   const [reversing, setReversing] = useState(false);
   const [reverseError, setReverseError] = useState<string | null>(null);
   const [proofPreview, setProofPreview] = useState<PaymentProof | null>(null);
+
+  const [attachTarget, setAttachTarget] = useState<GstPaymentRecord | null>(null);
+  const [pendingProof, setPendingProof] = useState<PaymentProof | null>(null);
+  const [attachingProof, setAttachingProof] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+
+  const handleConfirmAttachProof = async () => {
+    if (!attachTarget || !pendingProof?.secureUrl) return;
+    const paymentId = attachTarget._id || attachTarget.id;
+    setAttachingProof(true);
+    setAttachError(null);
+    try {
+      await apiClient.attachGstPaymentProof(invoiceId, paymentId, pendingProof, {
+        businessId,
+        idempotencyKey: createOperationIdempotencyKey('gst-attach-proof', `${invoiceId}-${paymentId}`),
+      });
+      setAttachTarget(null);
+      setPendingProof(null);
+      if (onProofAttached) {
+        await onProofAttached();
+      } else {
+        await onPaymentReversed();
+      }
+    } catch (err: unknown) {
+      setAttachError(
+        err instanceof Error && err.message ? err.message : 'Failed to attach payment proof.'
+      );
+    } finally {
+      setAttachingProof(false);
+    }
+  };
 
   const handleConfirmReverse = async () => {
     if (!reverseTarget) return;
@@ -167,7 +204,7 @@ export default function GstPaymentHistory({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  {proofUrl && (
+                  {proofUrl ? (
                     <button
                       type="button"
                       onClick={() => setProofPreview(p.proof || null)}
@@ -176,6 +213,22 @@ export default function GstPaymentHistory({
                       <Eye className="w-3.5 h-3.5" aria-hidden="true" />
                       View Proof
                     </button>
+                  ) : (
+                    !isReversed &&
+                    invoiceStatus === 'FINALIZED' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAttachTarget(p);
+                          setPendingProof(null);
+                          setAttachError(null);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-primary-500/30 bg-primary-soft/60 hover:bg-primary-soft text-xs font-semibold text-primary-800 cursor-pointer transition"
+                      >
+                        <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                        Add Proof
+                      </button>
+                    )
                   )}
 
                   {!isReversed && invoiceStatus !== 'DRAFT' && (
@@ -266,6 +319,93 @@ export default function GstPaymentHistory({
                   </>
                 ) : (
                   'Confirm Reversal'
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Attach Proof Later Modal */}
+      {attachTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="gst-attach-proof-title"
+        >
+          <div className="bg-surface-app border border-border-app rounded-2xl shadow-xl w-full max-w-lg p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 id="gst-attach-proof-title" className="text-base font-bold text-text-primary">
+                  Add Payment Proof ({formatInrFromMinor(attachTarget.amountMinor)})
+                </h3>
+                <p className="text-xs text-text-secondary mt-1">
+                  Upload from this device or scan QR from your phone. Payment amount and totals remain unchanged.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAttachTarget(null);
+                  setPendingProof(null);
+                }}
+                disabled={attachingProof}
+                className="p-1 text-text-muted hover:text-text-primary cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {attachError && (
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-danger-soft border border-danger-app/25 text-xs text-danger-app flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{attachError}</span>
+              </div>
+            )}
+
+            <PaymentProofUploader
+              proof={pendingProof}
+              onProofChange={setPendingProof}
+              invoiceId={invoiceId}
+              onDirectUpload={(file) =>
+                apiClient.uploadGstPaymentProof(invoiceId, file, { businessId })
+              }
+              metadata={{
+                invoiceNumber: invoiceNumber || undefined,
+                amountMinor: attachTarget.amountMinor,
+                method: attachTarget.method,
+              }}
+            />
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-border-app">
+              <button
+                type="button"
+                onClick={() => {
+                  setAttachTarget(null);
+                  setPendingProof(null);
+                }}
+                disabled={attachingProof}
+                className="px-3.5 py-2 rounded-xl border border-border-app bg-surface-app text-xs font-semibold text-text-secondary cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmAttachProof}
+                disabled={attachingProof || !pendingProof?.secureUrl}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-primary-600 text-white text-xs font-semibold hover:bg-primary-700 disabled:opacity-50 cursor-pointer"
+              >
+                {attachingProof ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    Saving Proof...
+                  </>
+                ) : (
+                  'Save Payment Proof'
                 )}
               </button>
             </div>

@@ -1,9 +1,10 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import Link from 'next/link';
+import { Suspense, useEffect, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useDashboard } from '../layout';
 import { apiClient } from '../../../lib/api/client';
+import type { GstAnalyticsScope } from '../../../lib/api/gst-invoice.types';
 import {
   AnalyticsOverview,
   AnalyticsPaymentMethods,
@@ -15,6 +16,7 @@ import {
 } from '../../../lib/api/types';
 import DateFilterBar, { DatePresetOption } from '../components/DateFilterBar';
 import SalesOverviewChart from '../components/SalesOverviewChart';
+import GstAnalyticsView from './components/GstAnalyticsView';
 import { getPaymentMethodIcon, getPaymentMethodColor } from '../components/PaymentMethodsSummaryCard';
 import {
   TrendingUp,
@@ -35,8 +37,28 @@ import {
   HelpCircle,
 } from 'lucide-react';
 
-export default function AnalyticsPage() {
+function normalizeScopeParam(raw: string | null): GstAnalyticsScope {
+  const upper = String(raw || '').trim().toUpperCase();
+  if (upper === 'NORMAL') return 'NORMAL';
+  if (upper === 'ALL') return 'ALL';
+  return 'GST';
+}
+
+function AnalyticsPageContent() {
   const { activeBusinessId } = useDashboard();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const scopeParam = normalizeScopeParam(searchParams.get('scope'));
+  const [invoiceScope, setInvoiceScope] = useState<GstAnalyticsScope>(scopeParam);
+
+  useEffect(() => {
+    setInvoiceScope(normalizeScopeParam(searchParams.get('scope')));
+  }, [searchParams]);
+
+  function handleScopeChange(nextScope: GstAnalyticsScope) {
+    setInvoiceScope(nextScope);
+    router.replace(`/dashboard/analytics?scope=${nextScope}`, { scroll: false });
+  }
 
   // Filters
   const [datePreset, setDatePreset] = useState<DatePresetOption>('THIS_MONTH');
@@ -61,7 +83,7 @@ export default function AnalyticsPage() {
   const [outstandingData, setOutstandingData] = useState<AnalyticsOutstanding | null>(null);
 
   async function loadAllAnalytics(preset: DatePresetOption, from?: string, to?: string) {
-    if (!activeBusinessId) return;
+    if (!activeBusinessId || invoiceScope === 'GST') return;
     setLoading(true);
     setErrorMsg(null);
 
@@ -69,6 +91,7 @@ export default function AnalyticsPage() {
       preset: preset !== 'CUSTOM' ? preset : undefined,
       from: preset === 'CUSTOM' ? from : undefined,
       to: preset === 'CUSTOM' ? to : undefined,
+      invoiceScope,
     };
 
     try {
@@ -87,7 +110,7 @@ export default function AnalyticsPage() {
         apiClient.getReceivingAccountsAnalytics(queryParams),
         apiClient.getCustomerAnalytics({ ...queryParams, sortBy: customerSort }),
         apiClient.getProductAnalytics({ ...queryParams, sortBy: productSort }),
-        apiClient.getOutstandingAnalytics(),
+        apiClient.getOutstandingAnalytics({ invoiceScope }),
       ]);
 
       setOverview(overviewRes);
@@ -105,8 +128,10 @@ export default function AnalyticsPage() {
   }
 
   useEffect(() => {
-    loadAllAnalytics(datePreset, customFrom, customTo);
-  }, [activeBusinessId, customerSort, productSort, groupBy]);
+    if (invoiceScope !== 'GST') {
+      loadAllAnalytics(datePreset, customFrom, customTo);
+    }
+  }, [activeBusinessId, customerSort, productSort, groupBy, invoiceScope]);
 
   function handleFilterChange(preset: DatePresetOption, from?: string, to?: string) {
     setDatePreset(preset);
@@ -146,25 +171,79 @@ export default function AnalyticsPage() {
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto pb-12">
-      {/* 1. Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      {/* 1. Header & Invoice Scope Switcher */}
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-black tracking-tight text-text-primary">Business Analytics</h1>
+          <h1 className="text-2xl font-black tracking-tight text-text-primary">
+            {invoiceScope === 'GST'
+              ? 'GST Analytics & Financial Reports'
+              : invoiceScope === 'NORMAL'
+              ? 'Normal Invoice Analytics'
+              : 'Combined Business Analytics'}
+          </h1>
           <p className="text-xs text-text-secondary mt-1">
-            Comprehensive business analysis across sales turnover, payments, accounts, customers, and services.
+            {invoiceScope === 'GST'
+              ? 'Dedicated GST taxable value, CGST/SGST/IGST, HSN/SAC, payment collections, and receivables aging.'
+              : invoiceScope === 'NORMAL'
+              ? 'Analytics scoped strictly to Normal (Non-GST) invoices and linked payments.'
+              : 'Combined analytics across both GST and Normal invoices.'}
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={exportToCSV}
-          disabled={loading || !productsData}
-          className="px-3.5 py-2 bg-surface-2-app hover:bg-surface-app border border-border-app rounded-xl text-xs font-bold text-text-secondary hover:text-text-primary transition flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
-        >
-          <Download className="w-4 h-4" />
-          <span>Export CSV Report</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <div
+            role="tablist"
+            aria-label="Analytics Invoice Scope"
+            className="inline-flex rounded-xl border border-border-app bg-surface-2-app p-1 text-xs shadow-xs"
+          >
+            {(
+              [
+                { id: 'GST', label: 'GST Invoices' },
+                { id: 'NORMAL', label: 'Normal Invoices' },
+                { id: 'ALL', label: 'All Invoices' },
+              ] as Array<{ id: GstAnalyticsScope; label: string }>
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                role="tab"
+                type="button"
+                aria-selected={invoiceScope === opt.id}
+                onClick={() => handleScopeChange(opt.id)}
+                className={`px-3.5 py-1.5 rounded-lg font-bold transition cursor-pointer ${
+                  invoiceScope === opt.id
+                    ? 'bg-primary-700 text-white shadow-xs'
+                    : 'text-text-secondary hover:text-text-primary'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {invoiceScope !== 'GST' && (
+            <button
+              type="button"
+              onClick={exportToCSV}
+              disabled={loading || !productsData}
+              className="px-3.5 py-2 bg-surface-2-app hover:bg-surface-app border border-border-app rounded-xl text-xs font-bold text-text-secondary hover:text-text-primary transition flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
+            >
+              <Download className="w-4 h-4" />
+              <span>Export CSV Report</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {invoiceScope === 'GST' ? (
+        activeBusinessId ? (
+          <GstAnalyticsView activeBusinessId={activeBusinessId} />
+        ) : (
+          <div className="p-8 bg-surface-app border border-border-app rounded-xl text-center text-xs text-text-muted">
+            Select a business workspace to view GST analytics.
+          </div>
+        )
+      ) : (
+        <>
 
       {/* 2. Global Filter Bar with Date Semantics Helper */}
       <div className="space-y-2">
@@ -721,6 +800,22 @@ export default function AnalyticsPage() {
           )}
         </div>
       )}
+        </>
+      )}
     </div>
+  );
+}
+
+export default function AnalyticsPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="p-8 text-center text-xs text-text-muted">
+          Loading Business &amp; GST Analytics…
+        </div>
+      }
+    >
+      <AnalyticsPageContent />
+    </Suspense>
   );
 }

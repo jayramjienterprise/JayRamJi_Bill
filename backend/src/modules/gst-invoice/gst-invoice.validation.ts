@@ -189,6 +189,7 @@ const paymentProofSchema = z
     secureUrl: z.string().url('Invalid payment proof URL').optional(),
     format: z.string().nullable().optional(),
     fileType: z.string().nullable().optional(),
+    originalFilename: z.string().max(260).nullable().optional(),
     uploadedAt: dateValueSchema.nullable().optional(),
   })
   .strict();
@@ -449,4 +450,27 @@ export const shareGstInvoiceSchema = z.object({
     })
     .passthrough()
     .optional(),
+});
+
+export const attachGstPaymentProofSchema = z.object({
+  params: z.object({
+    id: objectIdSchema,
+    paymentId: objectIdSchema,
+  }),
+  body: z
+    .object({
+      proof: paymentProofSchema.extend({
+        secureUrl: z.string().url('A valid payment proof URL is required'),
+      }),
+    })
+    .passthrough(),
+});
+
+export const auditGstReconciliationSchema = z.object({
+  query: z.object({
+    limit: z.coerce.number().int().min(1).max(1000).optional(),
+    onlyDiscrepancies: z
+      .enum(['true', 'false'])
+      .optional(),
+  }),
 });

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { authenticate, requireBusiness } from '../../middleware/auth';
+import { authenticate, requireBusiness, requireRole } from '../../middleware/auth';
 import {
   listConditions,
   createCondition,
@@ -14,8 +14,8 @@ router.use(authenticate);
 router.use(requireBusiness);
 
 router.get('/', listConditions);
-router.post('/', createCondition);
-router.put('/:id', updateCondition);
-router.delete('/:id', deleteCondition);
+router.post('/', requireRole(['OWNER', 'ADMIN']), createCondition);
+router.put('/:id', requireRole(['OWNER', 'ADMIN']), updateCondition);
+router.delete('/:id', requireRole(['OWNER', 'ADMIN']), deleteCondition);
 
 export default router;

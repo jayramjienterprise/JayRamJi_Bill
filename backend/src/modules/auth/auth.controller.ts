@@ -8,15 +8,59 @@ import { env } from '../../config/env';
 import { User } from '../../database/models/User';
 import { Business } from '../../database/models/Business';
 import { BusinessMember } from '../../database/models/BusinessMember';
+import { AmcTechnician } from '../../database/models/AmcTechnician';
 import { PasswordResetToken } from '../../database/models/PasswordResetToken';
 import { emailService } from '../../services/EmailService';
 import { AppError } from '../../middleware/errorHandler';
+
+const COMMON_PASSWORDS = new Set([
+  'password1234567',
+  '123456789012345',
+  '1234567890123456',
+  'qwertyuiopasdfg',
+  'admin1234567890',
+  'welcome12345678',
+  'jayramji1234567',
+  'jayramji@123456',
+  'tech@123',
+  'letmein12345678',
+]);
+
+const passwordPolicySchema = z
+  .string()
+  .min(15, 'Password must be at least 15 characters long')
+  .refine((val) => Buffer.byteLength(val, 'utf8') <= 72, {
+    message: 'Password must not exceed 72 UTF-8 bytes',
+  })
+  .refine((val) => !COMMON_PASSWORDS.has(val.trim().toLowerCase()), {
+    message: 'This password is too common. Please choose a stronger passphrase.',
+  })
+  .refine((val) => !/^([a-zA-Z0-9\W_])\1+$/.test(val.trim()), {
+    message: 'Password cannot consist of a single repeated character.',
+  });
+
+function signSessionToken(user: { _id: any; email: string; tokenVersion?: number }): string {
+  return jwt.sign(
+    {
+      userId: user._id.toString(),
+      email: user.email,
+      tokenVersion: user.tokenVersion ?? 0,
+    },
+    env.JWT_SECRET,
+    {
+      algorithm: 'HS256',
+      expiresIn: env.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'],
+      issuer: env.JWT_ISSUER,
+      audience: env.JWT_AUDIENCE,
+    }
+  );
+}
 
 // Zod schemas for input validation
 const registerSchema = z.object({
   name: z.string().min(1, 'Name is required'),
   email: z.string().email('Invalid email address'),
-  password: z.string().min(6, 'Password must be at least 6 characters long'),
+  password: passwordPolicySchema,
 });
 
 const loginSchema = z.object({
@@ -30,7 +74,7 @@ const forgotPasswordSchema = z.object({
 
 const resetPasswordSchema = z.object({
   token: z.string().min(1, 'Reset token is required'),
-  password: z.string().min(6, 'Password must be at least 6 characters long'),
+  password: passwordPolicySchema,
   confirmPassword: z.string().optional(),
 }).refine((data) => !data.confirmPassword || data.password === data.confirmPassword, {
   message: 'Passwords do not match',
@@ -221,11 +265,7 @@ export async function register(req: Request, res: Response, next: NextFunction):
     }
 
     // Generate session JWT token
-    const token = jwt.sign(
-      { userId: user._id.toString(), email: user.email },
-      env.JWT_SECRET,
-      { expiresIn: '7d' }
-    );
+    const token = signSessionToken(user);
 
     // Set browser HTTP-only session cookie
     res.cookie('token', token, COOKIE_OPTIONS);
@@ -251,7 +291,7 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
     const validated = loginSchema.parse(req.body);
     const emailNormalized = validated.email.toLowerCase();
 
-    const user = await User.findOne({ email: emailNormalized });
+    const user = await User.findOne({ email: emailNormalized }).select('+passwordHash');
     if (!user || !user.passwordHash) {
       return next(new AppError('Invalid email or password', 401, 'UNAUTHORIZED'));
     }
@@ -271,11 +311,7 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
     await user.save();
 
     // Generate JWT token
-    const token = jwt.sign(
-      { userId: user._id.toString(), email: user.email },
-      env.JWT_SECRET,
-      { expiresIn: '7d' }
-    );
+    const token = signSessionToken(user);
 
     res.cookie('token', token, COOKIE_OPTIONS);
 
@@ -366,7 +402,7 @@ export async function forgotPassword(req: Request, res: Response, next: NextFunc
     const validated = forgotPasswordSchema.parse(req.body);
     const emailNormalized = validated.email.toLowerCase().trim();
 
-    const user = await User.findOne({ email: emailNormalized });
+    const user = await User.findOne({ email: emailNormalized }).select('+passwordHash');
 
     if (user && user.status === 'ACTIVE') {
       // Generate cryptographically secure random token
@@ -442,6 +478,8 @@ export async function resetPassword(req: Request, res: Response, next: NextFunct
     const passwordHash = await bcrypt.hash(validated.password, saltRounds);
 
     user.passwordHash = passwordHash;
+    user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+    user.passwordChangedAt = new Date();
     await user.save();
 
     // Mark reset token as used
@@ -461,6 +499,122 @@ export async function resetPassword(req: Request, res: Response, next: NextFunct
       data: {
         message: 'Password updated successfully. You can now sign in with your new password.',
       },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const acceptInvitationSchema = z.object({
+  token: z.string().min(1, 'Invitation token is required'),
+  password: passwordPolicySchema.optional(),
+});
+
+/**
+ * Accepts a technician staff login invitation explicitly via a single-use token.
+ * Existing users must authenticate as the invited email before gaining business membership;
+ * new users must supply a compliant password.
+ * POST /api/auth/accept-invitation
+ */
+export async function acceptInvitation(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const validated = acceptInvitationSchema.parse(req.body);
+    const tokenHash = crypto.createHash('sha256').update(validated.token).digest('hex');
+
+    const technician = await AmcTechnician.findOne({ inviteTokenHash: tokenHash, active: true }).select(
+      '+inviteTokenHash'
+    );
+    if (!technician || !technician.email) {
+      return next(new AppError('This invitation link is invalid or has already been used.', 400, 'INVALID_INVITATION'));
+    }
+
+    if (!technician.inviteExpiresAt || new Date() > technician.inviteExpiresAt) {
+      return next(new AppError('This invitation link has expired.', 400, 'INVITATION_EXPIRED'));
+    }
+
+    const emailNormalized = technician.email.toLowerCase().trim();
+    let user = await User.findOne({ email: emailNormalized });
+
+    if (user) {
+      // Existing user must be explicitly authenticated as that account to accept membership
+      let sessionToken = req.cookies?.token;
+      if (!sessionToken && req.headers.authorization?.startsWith('Bearer ')) {
+        sessionToken = req.headers.authorization.split(' ')[1];
+      }
+      if (!sessionToken) {
+        return next(
+          new AppError(
+            'An account already exists for this email. Sign in first to accept this invitation.',
+            401,
+            'LOGIN_REQUIRED_FOR_INVITE'
+          )
+        );
+      }
+      let decoded: any;
+      try {
+        decoded = jwt.verify(sessionToken, env.JWT_SECRET, { algorithms: ['HS256'] });
+      } catch {
+        return next(new AppError('Invalid or expired session token', 401, 'UNAUTHORIZED'));
+      }
+      if (String(decoded.userId) !== String(user._id)) {
+        return next(
+          new AppError(
+            'Signed-in user does not match the invited email address.',
+            403,
+            'INVITE_USER_MISMATCH'
+          )
+        );
+      }
+      if (user.status !== 'ACTIVE') {
+        return next(new AppError('This user account has been suspended.', 403, 'FORBIDDEN'));
+      }
+    } else {
+      if (!validated.password) {
+        return next(
+          new AppError(
+            'A secure password (minimum 15 characters) is required to activate your account.',
+            400,
+            'PASSWORD_REQUIRED'
+          )
+        );
+      }
+      const passwordHash = await bcrypt.hash(validated.password, 10);
+      user = await User.create({
+        name: technician.name,
+        email: emailNormalized,
+        phone: technician.phone || null,
+        passwordHash,
+        status: 'ACTIVE',
+      });
+    }
+
+    await BusinessMember.findOneAndUpdate(
+      { businessId: technician.businessId, userId: user._id },
+      { businessId: technician.businessId, userId: user._id, role: 'STAFF', status: 'ACTIVE' },
+      { upsert: true, new: true }
+    );
+
+    technician.userId = user._id as any;
+    technician.inviteStatus = 'ACCEPTED';
+    technician.inviteTokenHash = null;
+    technician.inviteExpiresAt = null;
+    await technician.save();
+
+    const token = signSessionToken(user);
+    res.cookie('token', token, COOKIE_OPTIONS);
+
+    res.status(200).json({
+      success: true,
+      data: {
+        user: {
+          id: user._id,
+          name: user.name,
+          email: user.email,
+        },
+        businessId: technician.businessId,
+        role: 'STAFF',
+      },
+      message: 'Invitation accepted successfully.',
     });
   } catch (error) {
     next(error);

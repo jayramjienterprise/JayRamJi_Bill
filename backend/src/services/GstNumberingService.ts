@@ -1,8 +1,14 @@
+import crypto from 'crypto';
 import mongoose, { ClientSession } from 'mongoose';
 import { Business, IBusiness } from '../database/models/Business';
+import { BusinessMember } from '../database/models/BusinessMember';
 import { Invoice } from '../database/models/Invoice';
 import { InvoiceSequence, IInvoiceSequence } from '../database/models/InvoiceSequence';
 import { AppError } from '../middleware/errorHandler';
+import { executeWithOptionalTransaction } from '../utils/mongo-transaction';
+import { recordAuditLogSafely } from '../utils/audit-logger';
+
+const GST_SERIES_LOCK_TTL_MS = 10_000;
 
 export const GST_SEQUENCE_KEY = 'GST_INVOICE';
 export const NORMAL_SEQUENCE_KEY = 'INVOICE';
@@ -47,6 +53,7 @@ export interface UpdateManualGstSeriesParams {
   gstPrefix: string;
   nextNumber: number;
   padLength?: number;
+  actorId?: string | mongoose.Types.ObjectId;
   session?: ClientSession | null;
 }
 
@@ -363,6 +370,115 @@ export class GstNumberingService {
   }
 
   /**
+   * Acquires an atomic, fenced per-business lock for GST series configuration updates and allocations
+   * so simultaneous prefix/counter updates and invoice finalizations cannot interleave or produce duplicates.
+   */
+  private static async withGstSeriesLock<T>(
+    businessId: string | mongoose.Types.ObjectId,
+    session: ClientSession | null | undefined,
+    fn: (lockOperationId: string) => Promise<T>
+  ): Promise<T> {
+    if (session) {
+      return fn(crypto.randomUUID());
+    }
+
+    const operationId = crypto.randomUUID();
+    const maxWaitAttempts = 30;
+    let acquiredBusiness: IBusiness | null = null;
+
+    for (let attempt = 0; attempt < maxWaitAttempts; attempt++) {
+      const now = new Date();
+      const lockExpiresAt = new Date(now.getTime() + GST_SERIES_LOCK_TTL_MS);
+
+      acquiredBusiness = await Business.findOneAndUpdate(
+        {
+          _id: businessId,
+          $or: [
+            { gstSeriesLock: { $exists: false } },
+            { gstSeriesLock: null },
+            { 'gstSeriesLock.lockExpiresAt': null },
+            { 'gstSeriesLock.lockExpiresAt': { $lt: now } },
+          ],
+        },
+        {
+          $set: {
+            'gstSeriesLock.operationId': operationId,
+            'gstSeriesLock.lockExpiresAt': lockExpiresAt,
+          },
+        },
+        { new: true }
+      );
+
+      if (acquiredBusiness) {
+        // Also fence existing InvoiceSequence doc so concurrent allocateNextNumber loops cannot read mid-update config
+        await InvoiceSequence.updateOne(
+          { businessId, key: GST_SEQUENCE_KEY },
+          {
+            $set: {
+              updatingOperationId: operationId,
+              updatingLockExpiresAt: lockExpiresAt,
+            },
+          }
+        ).catch(() => {});
+        break;
+      }
+
+      const exists = await Business.exists({ _id: businessId });
+      if (!exists) {
+        throw new AppError('Business not found', 404, 'NOT_FOUND');
+      }
+
+      const delayMs = 15 + Math.floor(Math.random() * 25);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+
+    if (!acquiredBusiness) {
+      throw new AppError(
+        'Concurrent GST numbering operation in progress. Please retry momentarily.',
+        409,
+        'GST_SERIES_LOCK_BUSY'
+      );
+    }
+
+    try {
+      return await fn(operationId);
+    } finally {
+      await Promise.all([
+        InvoiceSequence.updateOne(
+          { businessId, key: GST_SEQUENCE_KEY, updatingOperationId: operationId },
+          { $set: { updatingOperationId: null, updatingLockExpiresAt: null } }
+        ).catch(() => {}),
+        Business.updateOne(
+          { _id: businessId, 'gstSeriesLock.operationId': operationId },
+          {
+            $set: {
+              'gstSeriesLock.operationId': null,
+              'gstSeriesLock.lockExpiresAt': null,
+            },
+          }
+        ).catch(() => {}),
+      ]);
+    }
+  }
+
+  private static async hasConflictingInvoiceNumber(
+    businessId: string | mongoose.Types.ObjectId,
+    prefix: string,
+    sequenceNum: number,
+    exactFormatted: string,
+    session: ClientSession | null = null
+  ): Promise<boolean> {
+    const numPattern = new RegExp(`^${escapeRegExp(prefix)}-0*${sequenceNum}$`, 'i');
+    const query = Invoice.exists({
+      businessId,
+      $or: [{ invoiceNumber: exactFormatted }, { invoiceNumber: { $regex: numPattern } }],
+    });
+    if (session) query.session(session);
+    const conflict = await query;
+    return Boolean(conflict);
+  }
+
+  /**
    * Manually updates the GST invoice prefix, padding, and starting/next sequence counter from Business Settings.
    * Prevents collisions with existing invoice numbers while permitting clean resets under a new prefix.
    */
@@ -377,6 +493,7 @@ export class GstNumberingService {
       gstPrefix,
       nextNumber,
       padLength = DEFAULT_MANUAL_GST_PAD_LENGTH,
+      actorId,
       session = null,
     } = params;
 
@@ -400,66 +517,135 @@ export class GstNumberingService {
       );
     }
 
-    const maxExistingForPrefix = await this.getMaxExistingGstNumber(businessId, session, validPrefix);
-    if (nextNumber <= maxExistingForPrefix) {
-      const existingFormatted = this.formatInvoiceNumber(validPrefix, maxExistingForPrefix, padLength);
-      throw new AppError(
-        `Starting number ${nextNumber} conflicts with existing GST invoice "${existingFormatted}". Choose ${maxExistingForPrefix + 1} or higher, or enter a new prefix.`,
-        409,
-        'GST_SERIES_NUMBER_CONFLICT'
-      );
-    }
+    return this.withGstSeriesLock(businessId, session, async (lockOperationId) => {
+      const applySeriesUpdate = async (txSession: ClientSession | null) => {
+        const maxExistingForPrefix = await this.getMaxExistingGstNumber(
+          businessId,
+          txSession,
+          validPrefix
+        );
+        if (nextNumber <= maxExistingForPrefix) {
+          const existingFormatted = this.formatInvoiceNumber(
+            validPrefix,
+            maxExistingForPrefix,
+            padLength
+          );
+          throw new AppError(
+            `Starting number ${nextNumber} conflicts with existing GST invoice "${existingFormatted}". Choose ${maxExistingForPrefix + 1} or higher, or enter a new prefix.`,
+            409,
+            'GST_SERIES_NUMBER_CONFLICT'
+          );
+        }
 
-    const previewNumber = this.formatInvoiceNumber(validPrefix, nextNumber, padLength);
-    const conflictQuery = Invoice.exists({ businessId, invoiceNumber: previewNumber });
-    if (session) conflictQuery.session(session);
-    const exactConflict = await conflictQuery;
-    if (exactConflict) {
-      throw new AppError(
-        `Invoice number "${previewNumber}" already exists in this workspace`,
-        409,
-        'GST_SERIES_NUMBER_CONFLICT'
-      );
-    }
+        const previewNumber = this.formatInvoiceNumber(validPrefix, nextNumber, padLength);
+        const conflict = await this.hasConflictingInvoiceNumber(
+          businessId,
+          validPrefix,
+          nextNumber,
+          previewNumber,
+          txSession
+        );
+        if (conflict) {
+          throw new AppError(
+            `Invoice number "${previewNumber}" already exists in this workspace`,
+            409,
+            'GST_SERIES_NUMBER_CONFLICT'
+          );
+        }
 
-    const businessUpdate = await Business.findByIdAndUpdate(
-      businessId,
-      {
-        $set: {
-          'invoiceSettings.gstPrefix': validPrefix,
-          'invoiceSettings.gstNumberPadding': padLength,
-        },
-      },
-      { new: true, runValidators: true, session: session || undefined }
-    );
+        const prevBusinessQuery = Business.findById(businessId).select('invoiceSettings');
+        if (txSession) prevBusinessQuery.session(txSession);
+        const prevBusiness = await prevBusinessQuery;
+        if (!prevBusiness) {
+          throw new AppError('Business not found', 404, 'NOT_FOUND');
+        }
 
-    if (!businessUpdate) {
-      throw new AppError('Business not found', 404, 'NOT_FOUND');
-    }
+        const prevSeqQuery = InvoiceSequence.findOne({ businessId, key: GST_SEQUENCE_KEY });
+        if (txSession) prevSeqQuery.session(txSession);
+        const prevSeq = await prevSeqQuery;
 
-    await InvoiceSequence.findOneAndUpdate(
-      { businessId, key: GST_SEQUENCE_KEY },
-      {
-        $set: {
+        await Business.findOneAndUpdate(
+          session
+            ? { _id: businessId }
+            : { _id: businessId, 'gstSeriesLock.operationId': lockOperationId },
+          {
+            $set: {
+              'invoiceSettings.gstPrefix': validPrefix,
+              'invoiceSettings.gstNumberPadding': padLength,
+            },
+          },
+          { new: true, runValidators: true, session: txSession || undefined }
+        );
+
+        await InvoiceSequence.findOneAndUpdate(
+          { businessId, key: GST_SEQUENCE_KEY },
+          {
+            $set: {
+              prefix: validPrefix,
+              nextNumber,
+              padLength,
+              updatingOperationId: null,
+              updatingLockExpiresAt: null,
+            },
+          },
+          {
+            upsert: true,
+            new: true,
+            setDefaultsOnInsert: true,
+            session: txSession || undefined,
+          }
+        );
+
+        let effectiveActorId = actorId;
+        if (!effectiveActorId) {
+          const ownerMemberQ = BusinessMember.findOne({
+            businessId,
+            role: 'OWNER',
+            status: 'ACTIVE',
+          }).select('userId');
+          if (txSession) ownerMemberQ.session(txSession);
+          const ownerMember = await ownerMemberQ.lean<{ userId: mongoose.Types.ObjectId } | null>();
+          effectiveActorId = ownerMember?.userId;
+        }
+        if (effectiveActorId) {
+          await recordAuditLogSafely(
+            {
+              businessId,
+              actorId: effectiveActorId,
+              action: 'GST_SERIES_UPDATED',
+              entity: 'BUSINESS',
+              entityId: prevBusiness._id,
+              eventKey: `GST_SERIES_UPDATED:${lockOperationId}`,
+              previousState: {
+                gstPrefix: prevSeq?.prefix || prevBusiness.invoiceSettings?.gstPrefix || null,
+                nextNumber: prevSeq?.nextNumber ?? null,
+                padLength: prevSeq?.padLength ?? prevBusiness.invoiceSettings?.gstNumberPadding ?? 4,
+              },
+              newState: {
+                gstPrefix: validPrefix,
+                nextNumber,
+                padLength,
+              },
+              metadata: { nextInvoiceNumber: previewNumber, operationId: lockOperationId },
+            },
+            txSession
+          );
+        }
+
+        return {
           prefix: validPrefix,
           nextNumber,
           padLength,
-        },
-      },
-      {
-        upsert: true,
-        new: true,
-        setDefaultsOnInsert: true,
-        session: session || undefined,
-      }
-    );
+          nextInvoiceNumber: previewNumber,
+        };
+      };
 
-    return {
-      prefix: validPrefix,
-      nextNumber,
-      padLength,
-      nextInvoiceNumber: previewNumber,
-    };
+      if (session) {
+        return applySeriesUpdate(session);
+      }
+      const { result } = await executeWithOptionalTransaction(applySeriesUpdate);
+      return result;
+    });
   }
 
   /**
@@ -508,9 +694,35 @@ export class GstNumberingService {
     };
   }
 
+  private static async waitIfSeriesUpdateInProgress(
+    businessId: string | mongoose.Types.ObjectId
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const [biz, seq] = await Promise.all([
+        Business.findById(businessId).select('gstSeriesLock').lean<IBusiness | null>(),
+        InvoiceSequence.findOne({ businessId, key: GST_SEQUENCE_KEY })
+          .select('updatingOperationId updatingLockExpiresAt')
+          .lean<IInvoiceSequence | null>(),
+      ]);
+      const bizLockExp = biz?.gstSeriesLock?.lockExpiresAt
+        ? new Date(biz.gstSeriesLock.lockExpiresAt).getTime()
+        : 0;
+      const seqLockExp = seq?.updatingLockExpiresAt
+        ? new Date(seq.updatingLockExpiresAt).getTime()
+        : 0;
+      const bizBusy = Boolean(biz?.gstSeriesLock?.operationId && bizLockExp > Date.now());
+      const seqBusy = Boolean(seq?.updatingOperationId && seqLockExp > Date.now());
+      if (!bizBusy && !seqBusy) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+  }
+
   /**
    * Atomically allocates and consumes the next GST invoice number for finalization.
-   * Safe under concurrent calls; never touches the NORMAL "INVOICE" sequence.
+   * Safe under concurrent calls; waits cleanly if a manual series reconfiguration is mid-flight,
+   * while executing parallel allocations via atomic single-document $inc without serial bottlenecks.
    */
   public static async allocateNextNumber(params: AllocateGstNumberParams): Promise<{
     invoiceNumber: string;
@@ -524,6 +736,8 @@ export class GstNumberingService {
       padLength: explicitPadLength,
       session = null,
     } = params;
+
+    await this.waitIfSeriesUpdateInProgress(businessId);
 
     const businessQuery = Business.findById(businessId);
     if (session) businessQuery.session(session);
@@ -547,13 +761,19 @@ export class GstNumberingService {
       });
     }
 
-    const maxAttempts = 25;
+    const maxAttempts = 30;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const now = new Date();
       const incremented = await InvoiceSequence.findOneAndUpdate(
         {
           businessId,
           key: GST_SEQUENCE_KEY,
           nextNumber: { $lte: GST_MAX_SEQUENCE_NUMBER },
+          $or: [
+            { updatingOperationId: null },
+            { updatingOperationId: { $exists: false } },
+            { updatingLockExpiresAt: { $lt: now } },
+          ],
         },
         { $inc: { nextNumber: 1 } },
         { new: true, session: session || undefined }
@@ -570,22 +790,36 @@ export class GstNumberingService {
             'GST_SEQUENCE_OVERFLOW'
           );
         }
+        if (attempt < maxAttempts - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          continue;
+        }
         throw new AppError('Failed to allocate GST invoice number', 500, 'SEQUENCE_ALLOCATION_FAILED');
       }
 
       const allocatedNum = incremented.nextNumber - 1;
-      const effectivePrefix = overridePrefix ? this.validateGstPrefix(overridePrefix) : incremented.prefix;
+      const effectivePrefix = overridePrefix
+        ? this.validateGstPrefix(overridePrefix)
+        : incremented.prefix;
       const effectivePad = this.resolveDefaultPadLength(
         business,
         effectivePrefix,
-        explicitPadLength
+        explicitPadLength !== undefined
+          ? explicitPadLength
+          : incremented.padLength === GST_NUMBER_PAD_LENGTH
+            ? GST_NUMBER_PAD_LENGTH
+            : undefined
       );
       const candidateNumber = this.formatInvoiceNumber(effectivePrefix, allocatedNum, effectivePad);
 
-      // Guard against manually assigned/imported invoice numbers already occupying candidateNumber
-      const conflictQuery = Invoice.exists({ businessId, invoiceNumber: candidateNumber });
-      if (session) conflictQuery.session(session);
-      const conflict = await conflictQuery;
+      // Guard against manually assigned/historical 6-digit invoice numbers already occupying this sequence
+      const conflict = await this.hasConflictingInvoiceNumber(
+        businessId,
+        effectivePrefix,
+        allocatedNum,
+        candidateNumber,
+        session
+      );
 
       if (!conflict) {
         return {

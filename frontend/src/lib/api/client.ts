@@ -4,16 +4,32 @@ import type {
   CalculateGstPreviewResponse,
   CreateGstInvoicePayload,
   FinalizeGstInvoicePayload,
+  GstAnalyticsOverviewResponse,
+  GstAnalyticsQueryParams,
+  GstAnalyticsScope,
+  GstCustomerReportResponse,
+  GstExportReportType,
+  GstHsnSacReportResponse,
   GstInvoice,
   GstInvoiceListParams,
   GstInvoiceListResponse,
+  GstInvoiceRegisterResponse,
   GstInvoiceRevision,
   GstNextNumberResponse,
+  GstOutstandingReportResponse,
+  GstPaymentAccountsResponse,
+  GstPaymentModesResponse,
   GstPaymentRecord,
   GstPaymentStatus,
+  GstPaymentTrendResponse,
   GstPreviewDto,
+  GstProductReportResponse,
+  GstRateBreakdownResponse,
+  GstReconciliationSummaryResponse,
   GstRetryPdfResponse,
+  GstSalesTrendResponse,
   GstShareLinkResponse,
+  GstTaxBreakdownResponse,
   GstWorkspaceContextResponse,
   RecordGstPaymentPayload,
   UpdateGstInvoicePayload,
@@ -94,7 +110,10 @@ class ApiClient {
   ): Promise<T> {
     const url = `${BASE_URL}${endpoint}`;
     
-    const headers: Record<string, string> = { ...(options.headers as Record<string, string>) };
+    const headers: Record<string, string> = {
+      'X-Requested-With': 'JayRamJi-Web',
+      ...(options.headers as Record<string, string>),
+    };
     if (!(options.body instanceof FormData)) {
       headers['Content-Type'] = 'application/json';
     }
@@ -530,12 +549,14 @@ class ApiClient {
     from?: string;
     to?: string;
     groupBy?: string;
+    invoiceScope?: GstAnalyticsScope;
   }): Promise<import('./types').AnalyticsOverview> {
     const query = new URLSearchParams();
     if (params?.preset) query.append('preset', params.preset);
     if (params?.from) query.append('from', params.from);
     if (params?.to) query.append('to', params.to);
     if (params?.groupBy) query.append('groupBy', params.groupBy);
+    if (params?.invoiceScope) query.append('invoiceScope', params.invoiceScope);
     return this.get<import('./types').AnalyticsOverview>(`/analytics/overview?${query.toString()}`);
   }
 
@@ -544,12 +565,14 @@ class ApiClient {
     from?: string;
     to?: string;
     groupBy?: string;
+    invoiceScope?: GstAnalyticsScope;
   }): Promise<{ currency: string; groupBy: string; series: import('./types').TimeSeriesPoint[] }> {
     const query = new URLSearchParams();
     if (params?.preset) query.append('preset', params.preset);
     if (params?.from) query.append('from', params.from);
     if (params?.to) query.append('to', params.to);
     if (params?.groupBy) query.append('groupBy', params.groupBy);
+    if (params?.invoiceScope) query.append('invoiceScope', params.invoiceScope);
     return this.get<{ currency: string; groupBy: string; series: import('./types').TimeSeriesPoint[] }>(
       `/analytics/sales-trend?${query.toString()}`
     );
@@ -559,11 +582,13 @@ class ApiClient {
     preset?: string;
     from?: string;
     to?: string;
+    invoiceScope?: GstAnalyticsScope;
   }): Promise<import('./types').AnalyticsPaymentMethods> {
     const query = new URLSearchParams();
     if (params?.preset) query.append('preset', params.preset);
     if (params?.from) query.append('from', params.from);
     if (params?.to) query.append('to', params.to);
+    if (params?.invoiceScope) query.append('invoiceScope', params.invoiceScope);
     return this.get<import('./types').AnalyticsPaymentMethods>(`/analytics/payment-methods?${query.toString()}`);
   }
 
@@ -571,11 +596,13 @@ class ApiClient {
     preset?: string;
     from?: string;
     to?: string;
+    invoiceScope?: GstAnalyticsScope;
   }): Promise<import('./types').AnalyticsReceivingAccounts> {
     const query = new URLSearchParams();
     if (params?.preset) query.append('preset', params.preset);
     if (params?.from) query.append('from', params.from);
     if (params?.to) query.append('to', params.to);
+    if (params?.invoiceScope) query.append('invoiceScope', params.invoiceScope);
     return this.get<import('./types').AnalyticsReceivingAccounts>(`/analytics/receiving-accounts?${query.toString()}`);
   }
 
@@ -585,6 +612,7 @@ class ApiClient {
     to?: string;
     sortBy?: 'sales' | 'orders' | 'outstanding';
     limit?: number;
+    invoiceScope?: GstAnalyticsScope;
   }): Promise<import('./types').AnalyticsCustomers> {
     const query = new URLSearchParams();
     if (params?.preset) query.append('preset', params.preset);
@@ -592,6 +620,7 @@ class ApiClient {
     if (params?.to) query.append('to', params.to);
     if (params?.sortBy) query.append('sortBy', params.sortBy);
     if (params?.limit) query.append('limit', params.limit.toString());
+    if (params?.invoiceScope) query.append('invoiceScope', params.invoiceScope);
     return this.get<import('./types').AnalyticsCustomers>(`/analytics/customers?${query.toString()}`);
   }
 
@@ -601,6 +630,7 @@ class ApiClient {
     to?: string;
     sortBy?: 'revenue' | 'quantity' | 'orders';
     limit?: number;
+    invoiceScope?: GstAnalyticsScope;
   }): Promise<import('./types').AnalyticsProducts> {
     const query = new URLSearchParams();
     if (params?.preset) query.append('preset', params.preset);
@@ -608,11 +638,172 @@ class ApiClient {
     if (params?.to) query.append('to', params.to);
     if (params?.sortBy) query.append('sortBy', params.sortBy);
     if (params?.limit) query.append('limit', params.limit.toString());
+    if (params?.invoiceScope) query.append('invoiceScope', params.invoiceScope);
     return this.get<import('./types').AnalyticsProducts>(`/analytics/products?${query.toString()}`);
   }
 
-  public async getOutstandingAnalytics(): Promise<import('./types').AnalyticsOutstanding> {
-    return this.get<import('./types').AnalyticsOutstanding>('/analytics/outstanding');
+  public async getOutstandingAnalytics(params?: {
+    invoiceScope?: GstAnalyticsScope;
+  }): Promise<import('./types').AnalyticsOutstanding> {
+    const query = new URLSearchParams();
+    if (params?.invoiceScope) query.append('invoiceScope', params.invoiceScope);
+    const qs = query.toString();
+    return this.get<import('./types').AnalyticsOutstanding>(
+      `/analytics/outstanding${qs ? `?${qs}` : ''}`
+    );
+  }
+
+  private buildGstAnalyticsQuery(params: GstAnalyticsQueryParams = {}): string {
+    const query = new URLSearchParams();
+    Object.entries(params).forEach(([key, val]) => {
+      if (val !== undefined && val !== null && val !== '') {
+        query.append(key, String(val));
+      }
+    });
+    const qs = query.toString();
+    return qs ? `?${qs}` : '';
+  }
+
+  public async getGstAnalyticsOverview(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstAnalyticsOverviewResponse> {
+    return this.get<GstAnalyticsOverviewResponse>(
+      `/gst-analytics/overview${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstSalesTrend(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstSalesTrendResponse> {
+    return this.get<GstSalesTrendResponse>(
+      `/gst-analytics/sales-trend${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstTaxBreakdown(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstTaxBreakdownResponse> {
+    return this.get<GstTaxBreakdownResponse>(
+      `/gst-analytics/tax-breakdown${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstRateBreakdown(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstRateBreakdownResponse> {
+    return this.get<GstRateBreakdownResponse>(
+      `/gst-analytics/gst-rates${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstHsnSacReport(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstHsnSacReportResponse> {
+    return this.get<GstHsnSacReportResponse>(
+      `/gst-analytics/hsn-sac${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstPaymentTrend(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstPaymentTrendResponse> {
+    return this.get<GstPaymentTrendResponse>(
+      `/gst-analytics/payment-trend${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstPaymentModes(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstPaymentModesResponse> {
+    return this.get<GstPaymentModesResponse>(
+      `/gst-analytics/payment-modes${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstPaymentAccounts(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstPaymentAccountsResponse> {
+    return this.get<GstPaymentAccountsResponse>(
+      `/gst-analytics/payment-accounts${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstCustomerReport(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstCustomerReportResponse> {
+    return this.get<GstCustomerReportResponse>(
+      `/gst-analytics/customers${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstProductReport(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstProductReportResponse> {
+    return this.get<GstProductReportResponse>(
+      `/gst-analytics/products${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstOutstandingReport(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstOutstandingReportResponse> {
+    return this.get<GstOutstandingReportResponse>(
+      `/gst-analytics/outstanding${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstInvoiceRegister(
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<GstInvoiceRegisterResponse> {
+    return this.get<GstInvoiceRegisterResponse>(
+      `/gst-analytics/invoice-register${this.buildGstAnalyticsQuery(params)}`,
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async getGstReconciliationSummary(
+    options?: GstRequestOptions
+  ): Promise<GstReconciliationSummaryResponse> {
+    return this.get<GstReconciliationSummaryResponse>(
+      '/gst-analytics/reconciliation-summary',
+      this.buildRequestOptions(options)
+    );
+  }
+
+  public async downloadGstAnalyticsCsv(
+    reportType: GstExportReportType,
+    params: GstAnalyticsQueryParams = {},
+    options?: GstRequestOptions
+  ): Promise<{ blob: Blob; filename: string; contentType: string }> {
+    const qs = this.buildGstAnalyticsQuery({ ...params, reportType } as GstAnalyticsQueryParams);
+    return this.fetchBinaryResource(
+      `/gst-analytics/export${qs}`,
+      `gst-${reportType}.csv`,
+      options
+    );
   }
 
   private buildRequestOptions(options?: GstRequestOptions): RequestInit {
@@ -851,13 +1042,36 @@ class ApiClient {
     payment: GstPaymentRecord;
     paymentSummary: { paidAmountMinor: number; dueAmountMinor: number; status: GstPaymentStatus };
   }> {
+    const effectiveOptions: GstRequestOptions = {
+      ...options,
+      idempotencyKey:
+        options?.idempotencyKey || createOperationIdempotencyKey('gst-reverse-pay', `${invoiceId}-${paymentId}`),
+    };
     return this.post<{
       payment: GstPaymentRecord;
       paymentSummary: { paidAmountMinor: number; dueAmountMinor: number; status: GstPaymentStatus };
     }>(
       `/gst-invoices/${invoiceId}/payments/${paymentId}/reverse`,
       reason ? { reason } : {},
-      this.buildRequestOptions(options)
+      this.buildRequestOptions(effectiveOptions)
+    );
+  }
+
+  public async attachGstPaymentProof(
+    invoiceId: string,
+    paymentId: string,
+    proof: PaymentProof,
+    options?: GstRequestOptions
+  ): Promise<{ payment: GstPaymentRecord }> {
+    const effectiveOptions: GstRequestOptions = {
+      ...options,
+      idempotencyKey:
+        options?.idempotencyKey || createOperationIdempotencyKey('gst-attach-proof', `${invoiceId}-${paymentId}`),
+    };
+    return this.patch<{ payment: GstPaymentRecord }>(
+      `/gst-invoices/${invoiceId}/payments/${paymentId}/proof`,
+      { proof },
+      this.buildRequestOptions(effectiveOptions)
     );
   }
 

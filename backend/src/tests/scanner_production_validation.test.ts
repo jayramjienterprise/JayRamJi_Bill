@@ -7034,7 +7034,8 @@ describe('Phase 5 — Production Validation, Accuracy Benchmarking & Observabili
       );
       const content = fs.readFileSync(frontendFile, 'utf8');
 
-      expect(content).toContain('Invoice extraction timed out. Please retry.');
+      expect(content).toContain('Bill analysis timed out. The AI service did not respond in time. Please try again.');
+      expect(content).toContain('setIsTimeoutError(true)');
       expect(content).toContain('CRITICAL RECONCILIATION ERROR');
       expect(content).toContain('Extracting purchase data...');
     });

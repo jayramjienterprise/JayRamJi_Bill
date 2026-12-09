@@ -230,8 +230,11 @@ export async function updateQuotation(req: Request, res: Response, next: NextFun
       updatePayload.validUntil = new Date(validated.validUntil);
     }
 
-    const updated = await AmcQuotation.findByIdAndUpdate(id, updatePayload, { new: true })
-      .populate('customerId', 'name contact address taxProfile');
+    const updated = await AmcQuotation.findOneAndUpdate(
+      { _id: id, businessId, active: true },
+      updatePayload,
+      { new: true }
+    ).populate('customerId', 'name contact address taxProfile');
 
     res.status(200).json({
       success: true,

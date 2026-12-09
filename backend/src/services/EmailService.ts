@@ -43,7 +43,7 @@ class EmailService {
         pass: env.EMAIL_PASS,
       },
       tls: {
-        rejectUnauthorized: false,
+        rejectUnauthorized: true,
         minVersion: 'TLSv1.2',
       },
     });
@@ -97,14 +97,21 @@ class EmailService {
    * Sends password reset email with secure 30-minute reset link
    */
   async sendPasswordResetEmail(toEmail: string, resetUrl: string, recipientName?: string): Promise<boolean> {
+    const greeting = recipientName ? `Hello ${recipientName},` : 'Hello,';
     const transporter = this.getTransporter();
 
     if (!transporter) {
-      console.log(`ℹ️ [EmailService (Mock)] In development/unconfigured mode. Reset URL for ${toEmail}: ${resetUrl}`);
+      if (env.EMAIL_RELAY_URL && env.INTERNAL_EMAIL_SECRET) {
+        return this.sendViaRelay({
+          to: toEmail,
+          subject: 'Reset your Jay Ramji Enterprise password',
+          text: `Jay Ramji Enterprise password reset requested. ${greeting}`,
+          html: `<p>Use your password reset link:</p><p><a href="${resetUrl}">Reset Your Password</a></p>`,
+        });
+      }
+      console.warn(`⚠️ [EmailService] Email transport unconfigured; password reset delivery skipped for ${toEmail}`);
       return false;
     }
-
-    const greeting = recipientName ? `Hello ${recipientName},` : 'Hello,';
 
     const htmlContent = `
 <!DOCTYPE html>
@@ -232,25 +239,63 @@ class EmailService {
   }
 
   /**
-   * Dispatches email via secure HTTPS API route to bypass cloud container SMTP blocks (e.g. Render/AWS)
+   * Sends a single-use technician/staff invitation email with an explicit acceptance link.
    */
-  private async sendViaRelay(payload: { to: string; subject: string; text?: string; html?: string }): Promise<boolean> {
-    const relayUrl =
-      env.EMAIL_RELAY_URL ||
-      (env.FRONTEND_URL ? `${env.FRONTEND_URL.replace(/\/$/, '')}/api/send-email` : '');
+  public async sendTechnicianInviteEmail(
+    toEmail: string,
+    inviteUrl: string,
+    recipientName: string,
+    businessName: string
+  ): Promise<boolean> {
+    const mailPayload = {
+      from: `"Jay Ramji Enterprise" <${env.EMAIL_USER}>`,
+      to: toEmail,
+      subject: `Invitation to join ${businessName} on Jay Ramji Enterprise`,
+      text: `Hello ${recipientName},\n\nYou have been invited as a staff technician for ${businessName}.\nAccept your invitation and set up your login credentials here:\n${inviteUrl}\n\nThis invitation expires in 48 hours. If you did not expect this invitation, you can ignore this email.`,
+      html: `<p>Hello ${recipientName.replace(/[&<>"']/g, '')},</p><p>You have been invited as a staff technician for <strong>${businessName.replace(/[&<>"']/g, '')}</strong>.</p><p><a href="${inviteUrl}">Accept Invitation</a> (expires in 48 hours).</p>`,
+    };
 
-    if (!relayUrl) {
-      console.warn('⚠️ [EmailService] No EMAIL_RELAY_URL or FRONTEND_URL configured for HTTPS relay.');
+    if (env.EMAIL_RELAY_URL) {
+      const relayed = await this.sendViaRelay(mailPayload);
+      if (relayed) return true;
+    }
+
+    const transporter = this.getTransporter();
+    if (!transporter) {
+      if (env.NODE_ENV === 'development') {
+        console.warn(`⚠️ [EmailService] Email transport unconfigured; technician invite dispatched for ${toEmail} (token omitted from logs).`);
+      }
       return false;
     }
 
     try {
-      console.log(`📡 [EmailService] Relaying email via HTTPS to: ${relayUrl}`);
+      await transporter.sendMail(mailPayload);
+      return true;
+    } catch (err: any) {
+      console.warn(`⚠️ [EmailService] Failed sending technician invite (${err.message}).`);
+      return false;
+    }
+  }
+
+  /**
+   * Dispatches email via secure HTTPS API route to bypass cloud container SMTP blocks (e.g. Render/AWS)
+   */
+  private async sendViaRelay(payload: { to: string; subject: string; text?: string; html?: string }): Promise<boolean> {
+    const relayUrl = env.EMAIL_RELAY_URL ? env.EMAIL_RELAY_URL.trim() : '';
+    const internalSecret = env.INTERNAL_EMAIL_SECRET ? env.INTERNAL_EMAIL_SECRET.trim() : '';
+
+    if (!relayUrl || !internalSecret || internalSecret.length < 32) {
+      console.warn('⚠️ [EmailService] EMAIL_RELAY_URL or valid 32+ char INTERNAL_EMAIL_SECRET not configured; relay skipped.');
+      return false;
+    }
+
+    try {
+      console.log(`📡 [EmailService] Relaying email via configured HTTPS relay.`);
       const res = await fetch(relayUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${env.INTERNAL_EMAIL_SECRET || env.JWT_SECRET}`,
+          'Authorization': `Bearer ${internalSecret}`,
         },
         body: JSON.stringify(payload),
       });

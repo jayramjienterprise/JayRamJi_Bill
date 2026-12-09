@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { authenticate, requireBusiness } from '../../middleware/auth';
+import { publicUploadRateLimiter } from '../../middleware/rateLimiter';
 import {
   createUploadSession,
   getUploadSessionStatus,
@@ -18,8 +19,8 @@ const upload = multer({
 const router = Router();
 
 // Public routes (Used by mobile phone scanning QR code)
-router.get('/public/:token', getPublicUploadSession);
-router.post('/public/:token/upload', upload.single('file'), uploadPublicProof);
+router.get('/public/:token', publicUploadRateLimiter, getPublicUploadSession);
+router.post('/public/:token/upload', publicUploadRateLimiter, upload.single('file'), uploadPublicProof);
 
 // Protected routes (Used by authenticated desktop/laptop billing user)
 router.post('/', authenticate, requireBusiness, createUploadSession);

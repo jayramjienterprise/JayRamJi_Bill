@@ -1,10 +1,18 @@
 import { Schema, model, Document } from 'mongoose';
 
+export interface ITechnicianProfileMetadata {
+  displayName?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  specialization?: string | null;
+}
+
 export interface IBusinessMember extends Document {
   businessId: Schema.Types.ObjectId;
   userId: Schema.Types.ObjectId;
   role: 'OWNER' | 'ADMIN' | 'STAFF';
   status: 'ACTIVE' | 'INVITED' | 'SUSPENDED';
+  technicianProfile?: ITechnicianProfileMetadata | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -32,6 +40,18 @@ const BusinessMemberSchema = new Schema<IBusinessMember>(
       required: true,
       enum: ['ACTIVE', 'INVITED', 'SUSPENDED'],
       default: 'ACTIVE',
+    },
+    technicianProfile: {
+      type: new Schema<ITechnicianProfileMetadata>(
+        {
+          displayName: { type: String, default: null, trim: true },
+          phone: { type: String, default: null, trim: true },
+          email: { type: String, default: null, lowercase: true, trim: true },
+          specialization: { type: String, default: null, trim: true },
+        },
+        { _id: false }
+      ),
+      default: null,
     },
   },
   {

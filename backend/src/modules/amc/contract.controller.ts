@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { Types } from 'mongoose';
 import { z } from 'zod';
 import { AmcContract, IAmcContractPlanSnapshot } from '../../database/models/AmcContract';
 import { AmcServiceVisit } from '../../database/models/AmcServiceVisit';
@@ -216,6 +217,36 @@ export async function createContract(req: Request, res: Response, next: NextFunc
       return next(new AppError('Customer not found', 404, 'CUSTOMER_NOT_FOUND'));
     }
 
+    // Tenant & lifecycle validation for linked quotation before creating contract
+    if (validated.quotationId) {
+      if (!Types.ObjectId.isValid(validated.quotationId)) {
+        return next(new AppError('Invalid quotation identifier', 400, 'INVALID_QUOTATION_ID'));
+      }
+      const linkedQuotation = await AmcQuotation.findOne({
+        _id: validated.quotationId,
+        businessId,
+        active: true,
+      });
+      if (!linkedQuotation) {
+        return next(new AppError('AMC Quotation not found in this business', 404, 'QUOTATION_NOT_FOUND'));
+      }
+      if (String(linkedQuotation.customerId) !== String(customer._id)) {
+        return next(
+          new AppError(
+            'Quotation customer does not match contract customer',
+            400,
+            'QUOTATION_CUSTOMER_MISMATCH'
+          )
+        );
+      }
+      if (linkedQuotation.status === 'CONVERTED_TO_CONTRACT') {
+        return next(new AppError('This quotation has already been converted to a contract', 400, 'ALREADY_CONVERTED'));
+      }
+      if (linkedQuotation.status === 'REJECTED') {
+        return next(new AppError('Rejected quotations cannot be converted into contracts', 400, 'QUOTATION_REJECTED'));
+      }
+    }
+
     // Verify covered units exist and belong to customer
     const equipmentIds = validated.coveredUnits.map((u) => u.acEquipmentId);
     const existingEquipments = await CustomerAcEquipment.find({
@@ -363,12 +394,33 @@ export async function createContract(req: Request, res: Response, next: NextFunc
       active: true,
     });
 
-    // If converted from a quotation, update quotation status
+    // If converted from a quotation, update quotation status with strict tenant ownership guard
     if (validated.quotationId) {
-      await AmcQuotation.findByIdAndUpdate(validated.quotationId, {
-        status: 'CONVERTED_TO_CONTRACT',
-        convertedContractId: contract._id,
-      });
+      const updatedQuotation = await AmcQuotation.findOneAndUpdate(
+        {
+          _id: validated.quotationId,
+          businessId,
+          active: true,
+          status: { $nin: ['CONVERTED_TO_CONTRACT', 'REJECTED'] },
+        },
+        {
+          $set: {
+            status: 'CONVERTED_TO_CONTRACT',
+            convertedContractId: contract._id,
+          },
+        },
+        { new: true }
+      );
+      if (!updatedQuotation) {
+        await AmcContract.deleteOne({ _id: contract._id, businessId });
+        return next(
+          new AppError(
+            'Quotation could not be converted (not found in business or already converted).',
+            409,
+            'QUOTATION_CONVERSION_CONFLICT'
+          )
+        );
+      }
     }
 
     const populated = await AmcContract.findById(contract._id)
@@ -399,14 +451,28 @@ export async function convertQuotationToContract(req: Request, res: Response, ne
     if (quotation.status === 'CONVERTED_TO_CONTRACT') {
       return next(new AppError('This quotation has already been converted to a contract', 400, 'ALREADY_CONVERTED'));
     }
+    if (quotation.status === 'REJECTED') {
+      return next(new AppError('Rejected quotations cannot be converted into contracts', 400, 'QUOTATION_REJECTED'));
+    }
 
-    // Default covered units: If user specified equipment IDs, fetch them; otherwise fetch all customer's AC units
-    let equipmentQuery: any = { customerId: quotation.customerId, businessId, active: true };
-    if (coveredEquipmentIds && Array.isArray(coveredEquipmentIds) && coveredEquipmentIds.length > 0) {
+    // Default covered units: If user specified equipment IDs, strictly verify ownership in business; otherwise fetch all customer's AC units
+    const equipmentQuery: any = { customerId: quotation.customerId, businessId, active: true };
+    const hasExplicitEquipmentIds =
+      coveredEquipmentIds && Array.isArray(coveredEquipmentIds) && coveredEquipmentIds.length > 0;
+    if (hasExplicitEquipmentIds) {
       equipmentQuery._id = { $in: coveredEquipmentIds };
     }
 
     let customerEquipments = await CustomerAcEquipment.find(equipmentQuery);
+    if (hasExplicitEquipmentIds && customerEquipments.length !== coveredEquipmentIds.length) {
+      return next(
+        new AppError(
+          'One or more selected AC units do not belong to this customer or business',
+          400,
+          'INVALID_EQUIPMENT_SELECTION'
+        )
+      );
+    }
     if (customerEquipments.length === 0) {
       // Auto-register a default AC unit for this customer from quotation line items so conversion succeeds seamlessly
       const firstItem = quotation.items?.[0];

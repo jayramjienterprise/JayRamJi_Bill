@@ -115,12 +115,20 @@ beforeEach(async () => {
     active: true,
   });
 
-  await BusinessMember.create({
-    userId: testUser._id,
-    businessId: business._id,
-    role: 'OWNER',
-    status: 'ACTIVE',
-  });
+  await BusinessMember.create([
+    {
+      userId: testUser._id,
+      businessId: business._id,
+      role: 'OWNER',
+      status: 'ACTIVE',
+    },
+    {
+      userId: technicianUser._id,
+      businessId: business._id,
+      role: 'STAFF',
+      status: 'ACTIVE',
+    },
+  ]);
 
   customer = await Customer.create({
     businessId: business._id,
@@ -224,13 +232,16 @@ describe('AMC Module Phase 2 - Service Visits Engine & Stock Deduction Tests', (
     expect(res.status).toBe(201);
     expect(res.body.success).toBe(true);
 
-    // 4 water services * 2 equipment units = 8 visits + 2 breakdown visits = 10 total visits
-    expect(res.body.data.length).toBe(10);
+    // 4 water services * 2 equipment units = 8 routine scheduled visits (ON_DEMAND breakdown repairs are logged ad-hoc, not pre-scheduled)
+    expect(res.body.data.length).toBe(8);
 
-    // Verify all generated visits are in SCHEDULED status
+    // Verify all generated visits are SCHEDULED routine WATER_SERVICE slots (4 per covered unit)
     const allVisits = await AmcServiceVisit.find({ contractId: contract._id });
-    expect(allVisits.length).toBe(10);
-    expect(allVisits[0].status).toBe('SCHEDULED');
+    expect(allVisits.length).toBe(8);
+    expect(allVisits.every((v) => v.status === 'SCHEDULED')).toBe(true);
+    expect(allVisits.every((v) => v.serviceType === 'WATER_SERVICE')).toBe(true);
+    expect(allVisits.filter((v) => v.acEquipmentId?.toString() === eqUnit1._id.toString()).length).toBe(4);
+    expect(allVisits.filter((v) => v.acEquipmentId?.toString() === eqUnit2._id.toString()).length).toBe(4);
   });
 
   it('should assign a technician using technicianId foreign key', async () => {

@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import fs from 'fs';
 import path from 'path';
 import { z } from 'zod';
 
@@ -13,7 +14,11 @@ const envSchema = z.object({
   CLOUDINARY_API_KEY: z.string().optional(),
   CLOUDINARY_API_SECRET: z.string().optional(),
   FRONTEND_URL: z.string().default('http://localhost:3000'),
+  ALLOWED_ORIGINS: z.string().optional().default(''),
   JWT_SECRET: z.string().default('development_jwt_signing_secret_key_1234567890'),
+  JWT_ISSUER: z.string().default('jayramji-bill-api'),
+  JWT_AUDIENCE: z.string().default('jayramji-bill-app'),
+  JWT_EXPIRES_IN: z.string().default('7d'),
   EMAIL_USER: z.string().optional().default(''),
   EMAIL_PASS: z.string().optional().default(''),
   EMAIL_SERVICE: z.string().optional().default(''),
@@ -21,7 +26,7 @@ const envSchema = z.object({
   EMAIL_PORT: z.coerce.number().optional().default(587),
   EMAIL_SECURE: z.coerce.boolean().optional().default(false),
   EMAIL_RELAY_URL: z.string().optional().default(''),
-  INTERNAL_EMAIL_SECRET: z.string().optional().default('jre_internal_email_secret_key_2026'),
+  INTERNAL_EMAIL_SECRET: z.string().optional().default(''),
   NVIDIA_NIM_API_KEY: z.string().optional().default(''),
   NVIDIA_NIM_MODEL: z.string().optional().default('meta/llama-3.2-11b-vision-instruct'),
   NVIDIA_NIM_BASE_URL: z.string().default('https://integrate.api.nvidia.com/v1'),
@@ -59,7 +64,11 @@ if (!parsed.success) {
     CLOUDINARY_API_KEY: process.env.CLOUDINARY_API_KEY || undefined,
     CLOUDINARY_API_SECRET: process.env.CLOUDINARY_API_SECRET || undefined,
     FRONTEND_URL: process.env.FRONTEND_URL || 'http://localhost:3000',
+    ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS || '',
     JWT_SECRET: process.env.JWT_SECRET || 'development_jwt_signing_secret_key_1234567890',
+    JWT_ISSUER: process.env.JWT_ISSUER || 'jayramji-bill-api',
+    JWT_AUDIENCE: process.env.JWT_AUDIENCE || 'jayramji-bill-app',
+    JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || '7d',
     EMAIL_USER: process.env.EMAIL_USER || '',
     EMAIL_PASS: process.env.EMAIL_PASS || '',
     EMAIL_SERVICE: process.env.EMAIL_SERVICE || '',
@@ -67,7 +76,7 @@ if (!parsed.success) {
     EMAIL_PORT: Number(process.env.EMAIL_PORT) || 587,
     EMAIL_SECURE: process.env.EMAIL_SECURE !== undefined ? process.env.EMAIL_SECURE === 'true' : false,
     EMAIL_RELAY_URL: process.env.EMAIL_RELAY_URL || '',
-    INTERNAL_EMAIL_SECRET: process.env.INTERNAL_EMAIL_SECRET || 'jre_internal_email_secret_key_2026',
+    INTERNAL_EMAIL_SECRET: process.env.INTERNAL_EMAIL_SECRET || '',
     NVIDIA_NIM_API_KEY: process.env.NVIDIA_NIM_API_KEY || '',
     NVIDIA_NIM_MODEL: process.env.NVIDIA_NIM_MODEL || 'meta/llama-3.2-11b-vision-instruct',
     NVIDIA_NIM_BASE_URL: process.env.NVIDIA_NIM_BASE_URL || 'https://integrate.api.nvidia.com/v1',
@@ -90,26 +99,120 @@ if (!parsed.success) {
   validatedEnv = parsed.data;
 }
 
-// Log missing production configurations without terminating the process
-if (validatedEnv.NODE_ENV === 'production') {
-  if (!validatedEnv.MONGODB_URI) {
-    console.error('❌ CONFIG ERROR: MONGODB_URI is not set in production environment variables');
+export interface ProductionEnvValidationResult {
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+}
+
+const KNOWN_INSECURE_SECRETS = new Set([
+  'development_jwt_signing_secret_key_1234567890',
+  'your_jwt_secret_key_change_in_production_1234567890',
+  'jre_internal_email_secret_key_2026',
+  'secret',
+  'changeme',
+]);
+
+export function validateProductionEnvironment(
+  target: Partial<Env> & { PUPPETEER_EXECUTABLE_PATH?: string } = validatedEnv
+): ProductionEnvValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  if (!target.MONGODB_URI || !String(target.MONGODB_URI).trim()) {
+    errors.push('MONGODB_URI is required in production.');
   }
-  if (!validatedEnv.JWT_SECRET || validatedEnv.JWT_SECRET === 'development_jwt_signing_secret_key_1234567890') {
-    console.warn('⚠️ CONFIG WARNING: JWT_SECRET is using default placeholder in production');
+
+  const jwtSecret = String(target.JWT_SECRET || '').trim();
+  if (!jwtSecret || KNOWN_INSECURE_SECRETS.has(jwtSecret)) {
+    errors.push('JWT_SECRET must be replaced with a cryptographically random production secret.');
+  } else if (jwtSecret.length < 32) {
+    errors.push('JWT_SECRET must be at least 32 characters in production.');
   }
-  if (!validatedEnv.CLOUDINARY_CLOUD_NAME || !validatedEnv.CLOUDINARY_API_KEY || !validatedEnv.CLOUDINARY_API_SECRET) {
-    console.warn('⚠️ CONFIG WARNING: Cloudinary credentials incomplete in production');
+
+  const frontendUrl = String(target.FRONTEND_URL || '').trim();
+  if (!frontendUrl) {
+    errors.push('FRONTEND_URL is required in production.');
+  } else {
+    try {
+      const parsedUrl = new URL(frontendUrl);
+      const host = parsedUrl.hostname.toLowerCase();
+      if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
+        errors.push('FRONTEND_URL cannot point to localhost or loopback in production.');
+      } else if (parsedUrl.protocol !== 'https:') {
+        errors.push('FRONTEND_URL must use https:// in production.');
+      }
+    } catch {
+      errors.push('FRONTEND_URL must be a valid URL in production.');
+    }
   }
+
+  const emailRelayUrl = String(target.EMAIL_RELAY_URL || '').trim();
+  const internalEmailSecret = String(target.INTERNAL_EMAIL_SECRET || '').trim();
+  if (emailRelayUrl) {
+    if (!internalEmailSecret || KNOWN_INSECURE_SECRETS.has(internalEmailSecret) || internalEmailSecret.length < 32) {
+      errors.push('INTERNAL_EMAIL_SECRET must be an independent 32+ character secret when EMAIL_RELAY_URL is configured.');
+    } else if (internalEmailSecret === jwtSecret) {
+      errors.push('INTERNAL_EMAIL_SECRET must not reuse JWT_SECRET.');
+    }
+  }
+
+  if (!target.CLOUDINARY_CLOUD_NAME || !target.CLOUDINARY_API_KEY || !target.CLOUDINARY_API_SECRET) {
+    warnings.push('Cloudinary credentials (CLOUDINARY_CLOUD_NAME / API_KEY / API_SECRET) are incomplete; PDF/asset uploads will fail in production.');
+  }
+
+  const execPath = target.PUPPETEER_EXECUTABLE_PATH ?? process.env.PUPPETEER_EXECUTABLE_PATH;
+  if (execPath && !fs.existsSync(execPath)) {
+    warnings.push(`PUPPETEER_EXECUTABLE_PATH (${execPath}) does not exist on disk.`);
+  }
+
+  return { ok: errors.length === 0, errors, warnings };
+}
+
+export function assertValidProductionEnvironment(
+  target: Partial<Env> & { PUPPETEER_EXECUTABLE_PATH?: string } = validatedEnv
+): void {
+  const report = validateProductionEnvironment(target);
+  for (const warn of report.warnings) {
+    console.warn(`⚠️ CONFIG WARNING: ${warn}`);
+  }
+  if (!report.ok) {
+    for (const err of report.errors) {
+      console.error(`❌ CONFIG ERROR: ${err}`);
+    }
+    throw new Error(`Invalid production environment configuration: ${report.errors.join(' ')}`);
+  }
+}
+
+// Fail closed in production startup unless inside Jest test runner
+if (validatedEnv.NODE_ENV === 'production' && !process.env.JEST_WORKER_ID) {
+  assertValidProductionEnvironment(validatedEnv);
 } else if (validatedEnv.NODE_ENV === 'development') {
   if (!validatedEnv.MONGODB_URI) {
     validatedEnv.MONGODB_URI = 'mongodb://127.0.0.1:27017/jayramji_bill';
   }
 }
 
+export function isSafeTestDatabaseUri(uri: string): boolean {
+  if (!uri || uri.startsWith('mongodb+srv://')) return false;
+  try {
+    const parsed = new URL(uri);
+    const host = parsed.hostname.toLowerCase();
+    const dbName = parsed.pathname.replace(/^\//, '').split('/')[0] || '';
+    const isLocalHost = host === '127.0.0.1' || host === 'localhost' || host === 'mongo' || host === 'mongodb';
+    return isLocalHost && /test/i.test(dbName);
+  } catch {
+    return false;
+  }
+}
+
 // Automatically isolate automated test runs into a dedicated local test database
-if (process.env.NODE_ENV === 'test') {
-  validatedEnv.MONGODB_URI = process.env.TEST_MONGODB_URI || 'mongodb://127.0.0.1:27017/jayramji_bill_test';
+if (process.env.NODE_ENV === 'test' || process.env.JEST_WORKER_ID) {
+  const testUri = process.env.TEST_MONGODB_URI || 'mongodb://127.0.0.1:27017/jayramji_bill_test';
+  if (!isSafeTestDatabaseUri(testUri)) {
+    throw new Error('TEST_MONGODB_URI must point to a local database whose name includes "test".');
+  }
+  validatedEnv.MONGODB_URI = testUri;
 }
 
 export const env = validatedEnv;

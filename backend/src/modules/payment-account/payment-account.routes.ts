@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { authenticate, requireBusiness } from '../../middleware/auth';
+import { authenticate, requireBusiness, requireRole } from '../../middleware/auth';
 import {
   listPaymentAccounts,
   getPaymentAccount,
@@ -16,10 +16,10 @@ router.use(authenticate);
 router.use(requireBusiness);
 
 router.get('/', listPaymentAccounts);
-router.post('/', createPaymentAccount);
+router.post('/', requireRole(['OWNER', 'ADMIN']), createPaymentAccount);
 router.get('/:id', getPaymentAccount);
-router.patch('/:id', updatePaymentAccount);
-router.post('/:id/deactivate', deactivatePaymentAccount);
-router.post('/:id/activate', activatePaymentAccount);
+router.patch('/:id', requireRole(['OWNER', 'ADMIN']), updatePaymentAccount);
+router.post('/:id/deactivate', requireRole(['OWNER', 'ADMIN']), deactivatePaymentAccount);
+router.post('/:id/activate', requireRole(['OWNER', 'ADMIN']), activatePaymentAccount);
 
 export default router;

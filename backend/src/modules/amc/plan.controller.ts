@@ -179,8 +179,11 @@ export async function updatePlan(req: Request, res: Response, next: NextFunction
       }
     }
 
-    const updated = await AmcPlan.findByIdAndUpdate(id, validated, { new: true })
-      .populate('partCoverages.productId', 'name uom defaultPriceMinor type');
+    const updated = await AmcPlan.findOneAndUpdate(
+      { _id: id, businessId, deletedAt: null },
+      validated,
+      { new: true }
+    ).populate('partCoverages.productId', 'name uom defaultPriceMinor type');
 
     res.status(200).json({
       success: true,

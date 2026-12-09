@@ -6,6 +6,8 @@ export interface IUser extends Document {
   phone: string | null;
   passwordHash: string | null;
   status: 'ACTIVE' | 'SUSPENDED';
+  tokenVersion: number;
+  passwordChangedAt: Date | null;
   lastLoginAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
@@ -32,13 +34,23 @@ const UserSchema = new Schema<IUser>(
     },
     passwordHash: { 
       type: String, 
-      default: null 
+      default: null,
+      select: false,
     },
     status: {
       type: String,
       enum: ['ACTIVE', 'SUSPENDED'],
       default: 'ACTIVE',
       required: true,
+    },
+    tokenVersion: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    passwordChangedAt: {
+      type: Date,
+      default: null,
     },
     lastLoginAt: { 
       type: Date, 
@@ -47,6 +59,18 @@ const UserSchema = new Schema<IUser>(
   },
   {
     timestamps: true,
+    toJSON: {
+      transform: (_doc: unknown, ret: Record<string, any>) => {
+        delete ret.passwordHash;
+        return ret;
+      },
+    },
+    toObject: {
+      transform: (_doc: unknown, ret: Record<string, any>) => {
+        delete ret.passwordHash;
+        return ret;
+      },
+    },
   }
 );
 

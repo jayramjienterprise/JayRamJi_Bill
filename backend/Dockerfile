@@ -51,7 +51,10 @@ COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 # Copy compiled JavaScript output from builder stage
-COPY --from=builder /app/dist ./dist
+COPY --from=builder --chown=node:node /app/dist ./dist
+RUN chown -R node:node /app
+
+USER node
 
 # Vercel provides dynamic PORT at runtime
 EXPOSE 5000

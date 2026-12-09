@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { AppError } from '../../middleware/errorHandler';
+import { GstFinancialReconciliationService } from '../../services/GstFinancialReconciliationService';
 import { GstInvoiceService } from './gst-invoice.service';
 
 export async function getNextGstInvoiceNumber(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -364,6 +365,60 @@ export async function disableGstShareLink(req: Request, res: Response, next: Nex
       req.params.id,
       req.user?._id
     );
+    res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function attachGstPaymentProof(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const actorId = req.user?._id;
+    if (!actorId) {
+      return next(new AppError('Authenticated user is required', 401, 'UNAUTHORIZED'));
+    }
+    const data = await GstInvoiceService.attachPaymentProof(
+      req.businessId!,
+      actorId,
+      req.params.id,
+      req.params.paymentId,
+      req.body.proof
+    );
+    res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getGstInvoiceReconciliation(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const data = await GstFinancialReconciliationService.reconcileGstInvoice(
+      req.businessId!,
+      req.params.id
+    );
+    res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function auditGstReconciliation(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const limit = req.query.limit ? Number(req.query.limit) : undefined;
+    const onlyDiscrepancies = req.query.onlyDiscrepancies === 'true';
+    const data = await GstFinancialReconciliationService.auditBusinessGstInvoices(req.businessId!, {
+      limit,
+      onlyDiscrepancies,
+    });
     res.status(200).json({
       success: true,
       data,

@@ -104,12 +104,13 @@ const PaymentSchema = new Schema<IPayment>(
 );
 
 PaymentSchema.index({ businessId: 1, invoiceId: 1 });
+PaymentSchema.index({ businessId: 1, status: 1, paidAt: -1 });
 PaymentSchema.index({ businessId: 1, createdAt: -1 });
 PaymentSchema.index(
   { businessId: 1, invoiceId: 1, idempotencyKey: 1 },
   {
     unique: true,
-    partialFilterExpression: { idempotencyKey: { $type: 'string' } },
+    partialFilterExpression: { idempotencyKey: { $type: 'string', $gt: '' } },
   }
 );
 

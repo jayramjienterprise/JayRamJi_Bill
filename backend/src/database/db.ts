@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { env } from '../config/env';
+import { env, isSafeTestDatabaseUri } from '../config/env';
 
 let cachedPromise: Promise<typeof mongoose> | null = null;
 
@@ -16,6 +16,9 @@ export async function connectDatabase(): Promise<void> {
   }
 
   const uri = env.MONGODB_URI;
+  if ((env.NODE_ENV === 'test' || process.env.JEST_WORKER_ID) && !isSafeTestDatabaseUri(uri)) {
+    throw new Error('Safety block: automated tests may not connect to a non-test database.');
+  }
 
   // Set up connection event listeners once
   if (mongoose.connection.listenerCount('connected') === 0) {

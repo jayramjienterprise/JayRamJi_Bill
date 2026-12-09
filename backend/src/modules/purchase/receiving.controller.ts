@@ -64,6 +64,96 @@ export async function processReceiving(params: {
     throw new AppError('Cannot receive items for a cancelled purchase', 400, 'PURCHASE_CANCELLED');
   }
 
+  // Helper to verify idempotent replay matches original items payload and reconcile purchase state
+  const handleIdempotentReceiptReplay = async (existingReceipt: any) => {
+    const requestedMap = new Map<string, number>();
+    for (const reqIt of itemsToReceive) {
+      requestedMap.set(reqIt.purchaseItemId.toString(), reqIt.quantityReceived);
+    }
+    const existingMap = new Map<string, number>();
+    for (const recIt of existingReceipt.items || []) {
+      existingMap.set(recIt.purchaseItemId.toString(), recIt.quantityReceived);
+    }
+    const payloadMatches =
+      requestedMap.size === existingMap.size &&
+      Array.from(requestedMap.entries()).every(([k, qty]) => existingMap.get(k) === qty);
+    if (!payloadMatches) {
+      throw new AppError(
+        'Idempotency key has already been used for a different receiving payload',
+        409,
+        'IDEMPOTENCY_KEY_CONFLICT'
+      );
+    }
+
+    // Crash-recovery reconciliation:
+    // Verify if any inventory transactions or stock increments were missed due to a mid-operation crash
+    for (const recItem of existingReceipt.items) {
+      const itemTxKey = `RECEIPT_ITEM_${existingReceipt._id}_${recItem.purchaseItemId}`;
+      const existingTx = await InventoryTransaction.findOne({
+        businessId: bId,
+        idempotencyKey: itemTxKey,
+      });
+
+      if (!existingTx) {
+        await Product.findByIdAndUpdate(recItem.productId, {
+          $inc: { stockQuantity: recItem.quantityReceived },
+          $set: {
+            lastPurchasePriceMinor: Math.round((recItem.unitPurchasePrice || 0) * 100),
+          },
+        });
+
+        try {
+          await InventoryTransaction.create({
+            businessId: bId,
+            productId: recItem.productId,
+            quantity: recItem.quantityReceived,
+            transactionType: 'PURCHASE_RECEIPT',
+            referenceType: 'PURCHASE_RECEIPT',
+            referenceId: existingReceipt._id,
+            purchaseId: purchase._id,
+            unitCostPrice: recItem.unitPurchasePrice,
+            idempotencyKey: itemTxKey,
+            notes: existingReceipt.deliveryChallanNumber
+              ? `Purchase Receipt ${existingReceipt.receiptNumber} (Challan: ${existingReceipt.deliveryChallanNumber})`
+              : `Purchase Receipt ${existingReceipt.receiptNumber}`,
+          });
+        } catch (txErr: any) {
+          if (txErr.code !== 11000) throw txErr;
+        }
+      }
+    }
+
+    // Reconcile purchase line item quantities if not yet reflected
+    let purchaseDirty = false;
+    for (const recItem of existingReceipt.items) {
+      const pItem = purchase.items.find(
+        (it: any) => it._id.toString() === recItem.purchaseItemId.toString()
+      );
+      if (pItem && pItem.receivedQuantity < recItem.quantityReceived) {
+        pItem.receivedQuantity = recItem.quantityReceived;
+        pItem.remainingQuantity = Math.max(0, pItem.orderedQuantity - pItem.receivedQuantity);
+        if (pItem.receivedQuantity >= pItem.orderedQuantity) {
+          pItem.receivingStatus = 'RECEIVED';
+        } else if (pItem.receivedQuantity > 0) {
+          pItem.receivingStatus = 'PARTIALLY_RECEIVED';
+        }
+        purchaseDirty = true;
+      }
+    }
+
+    const calculatedStatus = calculateOverallReceivingStatus(purchase.items);
+    if (purchase.receivingStatus !== calculatedStatus) {
+      purchase.receivingStatus = calculatedStatus;
+      purchaseDirty = true;
+    }
+
+    if (purchaseDirty) {
+      await purchase.save();
+    }
+
+    return existingReceipt;
+  };
+
   // Phase 4.2 Step 0: Idempotency & Crash-Recovery Pre-check
   if (idempotencyKey) {
     const existingReceipt = await PurchaseReceipt.findOne({
@@ -73,75 +163,7 @@ export async function processReceiving(params: {
     });
 
     if (existingReceipt) {
-      // Crash-recovery reconciliation:
-      // Verify if any inventory transactions or stock increments were missed due to a mid-operation crash
-      for (const recItem of existingReceipt.items) {
-        const itemTxKey = `RECEIPT_ITEM_${existingReceipt._id}_${recItem.purchaseItemId}`;
-        const existingTx = await InventoryTransaction.findOne({
-          businessId: bId,
-          idempotencyKey: itemTxKey,
-        });
-
-        if (!existingTx) {
-          // Transaction missing! Server crashed after receipt creation but before transaction/stock update.
-          // Increment stock and record immutable transaction
-          await Product.findByIdAndUpdate(recItem.productId, {
-            $inc: { stockQuantity: recItem.quantityReceived },
-            $set: {
-              lastPurchasePriceMinor: Math.round((recItem.unitPurchasePrice || 0) * 100),
-            },
-          });
-
-          try {
-            await InventoryTransaction.create({
-              businessId: bId,
-              productId: recItem.productId,
-              quantity: recItem.quantityReceived,
-              transactionType: 'PURCHASE_RECEIPT',
-              referenceType: 'PURCHASE_RECEIPT',
-              referenceId: existingReceipt._id,
-              purchaseId: purchase._id,
-              unitCostPrice: recItem.unitPurchasePrice,
-              idempotencyKey: itemTxKey,
-              notes: existingReceipt.deliveryChallanNumber
-                ? `Purchase Receipt ${existingReceipt.receiptNumber} (Challan: ${existingReceipt.deliveryChallanNumber})`
-                : `Purchase Receipt ${existingReceipt.receiptNumber}`,
-            });
-          } catch (txErr: any) {
-            if (txErr.code !== 11000) throw txErr;
-          }
-        }
-      }
-
-      // Reconcile purchase line item quantities if not yet reflected
-      let purchaseDirty = false;
-      for (const recItem of existingReceipt.items) {
-        const pItem = purchase.items.find(
-          (it: any) => it._id.toString() === recItem.purchaseItemId.toString()
-        );
-        if (pItem && pItem.receivedQuantity < recItem.quantityReceived) {
-          pItem.receivedQuantity = recItem.quantityReceived;
-          pItem.remainingQuantity = Math.max(0, pItem.orderedQuantity - pItem.receivedQuantity);
-          if (pItem.receivedQuantity >= pItem.orderedQuantity) {
-            pItem.receivingStatus = 'RECEIVED';
-          } else if (pItem.receivedQuantity > 0) {
-            pItem.receivingStatus = 'PARTIALLY_RECEIVED';
-          }
-          purchaseDirty = true;
-        }
-      }
-
-      const calculatedStatus = calculateOverallReceivingStatus(purchase.items);
-      if (purchase.receivingStatus !== calculatedStatus) {
-        purchase.receivingStatus = calculatedStatus;
-        purchaseDirty = true;
-      }
-
-      if (purchaseDirty) {
-        await purchase.save();
-      }
-
-      return existingReceipt;
+      return handleIdempotentReceiptReplay(existingReceipt);
     }
   }
 
@@ -162,6 +184,18 @@ export async function processReceiving(params: {
     }
 
     if (itemInput.quantityReceived > purchaseItem.remainingQuantity) {
+      // Check if a concurrent request with the same idempotencyKey won the race before throwing OVER_RECEIVING_NOT_ALLOWED
+      if (idempotencyKey) {
+        const raceReceipt = await PurchaseReceipt.findOne({
+          businessId: bId,
+          purchaseId: purchase._id,
+          idempotencyKey,
+        });
+        if (raceReceipt) {
+          return handleIdempotentReceiptReplay(raceReceipt);
+        }
+      }
+
       throw new AppError(
         `Cannot receive ${itemInput.quantityReceived} units for "${purchaseItem.productNameSnapshot}". Remaining quantity is only ${purchaseItem.remainingQuantity}.`,
         400,

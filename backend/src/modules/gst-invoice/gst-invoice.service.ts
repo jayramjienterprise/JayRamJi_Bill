@@ -3,7 +3,7 @@ import fs from 'fs';
 import fsPromises from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { Types } from 'mongoose';
+import { ClientSession, Types } from 'mongoose';
 import { v2 as cloudinary } from 'cloudinary';
 import { env } from '../../config/env';
 import { Asset } from '../../database/models/Asset';
@@ -11,6 +11,8 @@ import { AuditLog } from '../../database/models/AuditLog';
 import { Business, IBusiness } from '../../database/models/Business';
 import { Customer, ICustomer } from '../../database/models/Customer';
 import { IInvoice, Invoice, SupplyType } from '../../database/models/Invoice';
+import { recordAuditLogSafely } from '../../utils/audit-logger';
+import { executeWithOptionalTransaction } from '../../utils/mongo-transaction';
 
 type DocumentHistoryEntry = NonNullable<NonNullable<IInvoice['document']>['history']>[number];
 import { InvoiceRevision } from '../../database/models/InvoiceRevision';
@@ -127,7 +129,66 @@ STATE_NAME_TO_CODE_MAP['andhra pradesh'] = '37';
 STATE_NAME_TO_CODE_MAP['jammu and kashmir'] = '01';
 
 const LOCK_TTL_MS = 60_000;
+const PAYMENT_LOCK_TTL_MS = 15_000;
 const GST_PDF_CACHE_ROOT = path.join(os.tmpdir(), 'jayramji_gst_pdf_cache');
+
+export function validateProofFileMagicAndSize(file: Express.Multer.File): string {
+  const allowedMimeTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/pdf'];
+  const allowedExtensions = ['png', 'jpg', 'jpeg', 'webp', 'pdf'];
+  const fileExt = file.originalname.split('.').pop()?.toLowerCase() || '';
+
+  if (!fileExt || !allowedExtensions.includes(fileExt)) {
+    throw new AppError('Only PNG, JPG, JPEG, WEBP, and PDF files are allowed', 400, 'BAD_REQUEST');
+  }
+  if (!allowedMimeTypes.includes(file.mimetype)) {
+    throw new AppError('Invalid file format. Only PNG, JPG, WEBP, and PDF files are allowed.', 400, 'BAD_REQUEST');
+  }
+  if (!file.buffer || file.size === 0 || file.buffer.length === 0) {
+    throw new AppError('Uploaded payment proof file is empty', 400, 'BAD_REQUEST');
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    throw new AppError('File size exceeds 10MB limit', 400, 'BAD_REQUEST');
+  }
+
+  // Always block executable/HTML payloads disguised as images
+  const headAscii = file.buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+  if (
+    (file.buffer.length >= 2 && file.buffer[0] === 0x4d && file.buffer[1] === 0x5a) || // PE/EXE MZ header
+    headAscii.startsWith('<html') ||
+    headAscii.startsWith('<!doctype') ||
+    headAscii.startsWith('<script') ||
+    headAscii.startsWith('#!')
+  ) {
+    throw new AppError('Executable or script payloads are not permitted as payment proof', 400, 'BAD_REQUEST');
+  }
+
+  if (process.env.NODE_ENV !== 'test') {
+    const b = file.buffer;
+    const isPng = b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+    const isJpg = b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+    const isWebp =
+      b.length >= 12 &&
+      b.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      b.subarray(8, 12).toString('ascii') === 'WEBP';
+    const isPdf = b.length >= 5 && b.subarray(0, 5).toString('ascii') === '%PDF-';
+
+    const matchesMime =
+      (file.mimetype === 'image/png' && isPng) ||
+      ((file.mimetype === 'image/jpeg' || file.mimetype === 'image/jpg') && isJpg) ||
+      (file.mimetype === 'image/webp' && isWebp) ||
+      (file.mimetype === 'application/pdf' && isPdf);
+
+    if (!matchesMime) {
+      throw new AppError(
+        'Uploaded file content does not match a valid PNG, JPEG, WEBP, or PDF signature',
+        400,
+        'INVALID_FILE_SIGNATURE'
+      );
+    }
+  }
+
+  return fileExt;
+}
 
 export interface GeneratedGstDocumentArtifact {
   pdfBuffer: Buffer;
@@ -1090,79 +1151,128 @@ function buildPaymentSummary(grandTotalMinor: number, paidAmountMinor: number): 
  */
 async function reconcileInvoicePaymentSummary(
   businessId: string,
-  invoiceId: Types.ObjectId
+  invoiceId: Types.ObjectId,
+  options?: { session?: ClientSession | null; paymentOperationId?: string }
 ): Promise<{
   paymentSummary: { paidAmountMinor: number; dueAmountMinor: number; status: 'UNPAID' | 'PARTIALLY_PAID' | 'PAID' };
   grandTotalMinor: number;
 }> {
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const [latestInvoice, confirmedPayments] = await Promise.all([
-      Invoice.findOne({ _id: invoiceId, businessId }).select('totals.grandTotalMinor revisionNumber'),
-      Payment.find({ businessId, invoiceId, status: 'CONFIRMED' }),
-    ]);
+  const session = options?.session ?? null;
+  const maxAttempts = session ? 1 : 5;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const invQ = Invoice.findOne({ _id: invoiceId, businessId }).select(
+      'totals.grandTotalMinor revisionNumber paymentOperation'
+    );
+    const payQ = Payment.find({ businessId, invoiceId, status: 'CONFIRMED' });
+    if (session) {
+      invQ.session(session);
+      payQ.session(session);
+    }
+
+    const [latestInvoice, confirmedPayments] = await Promise.all([invQ, payQ]);
 
     if (!latestInvoice) {
       throw new AppError('GST invoice not found during payment reconciliation', 404, 'NOT_FOUND');
+    }
+
+    if (options?.paymentOperationId) {
+      const exp = latestInvoice.paymentOperation?.lockExpiresAt
+        ? new Date(latestInvoice.paymentOperation.lockExpiresAt).getTime()
+        : 0;
+      if (
+        latestInvoice.paymentOperation?.operationId !== options.paymentOperationId ||
+        exp <= Date.now()
+      ) {
+        throw new AppError(
+          'Payment operation lock expired or was superseded by another worker.',
+          409,
+          'GST_PAYMENT_LOCK_LOST'
+        );
+      }
     }
 
     const grandTotalMinor = latestInvoice.totals?.grandTotalMinor ?? 0;
     const paidMinor = confirmedPayments.reduce((sum, p) => sum + p.amountMinor, 0);
     const paymentSummary = buildPaymentSummary(grandTotalMinor, paidMinor);
 
+    const filter: Record<string, any> = {
+      _id: invoiceId,
+      businessId,
+      'totals.grandTotalMinor': grandTotalMinor,
+      revisionNumber: latestInvoice.revisionNumber || 1,
+    };
+    if (options?.paymentOperationId) {
+      filter['paymentOperation.operationId'] = options.paymentOperationId;
+      filter['paymentOperation.lockExpiresAt'] = { $gt: new Date() };
+    }
+
     const updated = await Invoice.findOneAndUpdate(
-      {
-        _id: invoiceId,
-        businessId,
-        'totals.grandTotalMinor': grandTotalMinor,
-        revisionNumber: latestInvoice.revisionNumber || 1,
-      },
+      filter,
       { $set: { paymentSummary } },
-      { new: true }
+      { new: true, session: session || undefined }
     );
 
     if (updated) {
       return { paymentSummary, grandTotalMinor };
+    }
+
+    if (options?.paymentOperationId) {
+      throw new AppError(
+        'Payment operation lock expired or was superseded before summary update.',
+        409,
+        'GST_PAYMENT_LOCK_LOST'
+      );
     }
   }
 
   throw new AppError('Concurrent updates prevented payment summary reconciliation', 409, 'CONFLICT');
 }
 
-async function createRevisionIdempotently(params: {
-  businessId: string;
-  invoiceId: Types.ObjectId;
-  revisionNumber: number;
-  action: 'CREATED' | 'FINALIZED' | 'EDITED' | 'CANCELLED';
-  summary: string;
-  changes: string[];
-  snapshot: Record<string, any>;
-  totals: Record<string, any>;
-  actorId: Types.ObjectId | string;
-  actorName: string;
-}): Promise<boolean> {
-  const existing = await InvoiceRevision.findOne({
+async function createRevisionIdempotently(
+  params: {
+    businessId: string;
+    invoiceId: Types.ObjectId;
+    revisionNumber: number;
+    action: 'CREATED' | 'FINALIZED' | 'EDITED' | 'CANCELLED';
+    summary: string;
+    changes: string[];
+    snapshot: Record<string, any>;
+    totals: Record<string, any>;
+    actorId: Types.ObjectId | string;
+    actorName: string;
+  },
+  session?: ClientSession | null
+): Promise<boolean> {
+  const existingQuery = InvoiceRevision.findOne({
     businessId: params.businessId,
     invoiceId: params.invoiceId,
     revisionNumber: params.revisionNumber,
   });
+  if (session) existingQuery.session(session);
+  const existing = await existingQuery;
   if (existing) {
     return false;
   }
 
   try {
-    await InvoiceRevision.create({
-      businessId: params.businessId,
-      invoiceId: params.invoiceId,
-      revisionNumber: params.revisionNumber,
-      action: params.action,
-      summary: params.summary,
-      changes: params.changes,
-      snapshot: params.snapshot,
-      totals: params.totals,
-      performedBy: params.actorId,
-      performedByName: params.actorName,
-      createdAt: new Date(),
-    });
+    await InvoiceRevision.create(
+      [
+        {
+          businessId: params.businessId,
+          invoiceId: params.invoiceId,
+          revisionNumber: params.revisionNumber,
+          action: params.action,
+          summary: params.summary,
+          changes: params.changes,
+          snapshot: params.snapshot,
+          totals: params.totals,
+          performedBy: params.actorId,
+          performedByName: params.actorName,
+          createdAt: new Date(),
+        },
+      ],
+      session ? { session } : undefined
+    );
     return true;
   } catch (err: any) {
     if (err.code === 11000) {
@@ -1187,7 +1297,8 @@ function uploadPaymentProofBuffer(buffer: Buffer, options: Record<string, any>):
 async function findConflictingGstInvoiceNumber(
   businessId: string,
   normalizedNumber: string,
-  excludeInvoiceId?: string
+  excludeInvoiceId?: string,
+  session?: ClientSession | null
 ): Promise<boolean> {
   const match = normalizedNumber.match(/^(.+)-(\d+)$/);
   const numberConditions: Record<string, any>[] = [{ invoiceNumber: normalizedNumber }];
@@ -1210,7 +1321,9 @@ async function findConflictingGstInvoiceNumber(
   if (excludeInvoiceId && Types.ObjectId.isValid(excludeInvoiceId)) {
     query._id = { $ne: new Types.ObjectId(excludeInvoiceId) };
   }
-  return Boolean(await Invoice.exists(query));
+  const existsQuery = Invoice.exists(query);
+  if (session) existsQuery.session(session);
+  return Boolean(await existsQuery);
 }
 
 export class GstInvoiceService {
@@ -1538,16 +1651,109 @@ export class GstInvoiceService {
     const sortField = (query.sortBy && sortFieldMap[query.sortBy]) || 'createdAt';
     const sortDir = query.sortOrder === 'asc' ? 1 : -1;
 
-    const [invoices, total] = await Promise.all([
+    const aggMatch: Record<string, any> = {
+      ...filter,
+      businessId: new Types.ObjectId(businessId),
+    };
+    if (query.customerId && Types.ObjectId.isValid(query.customerId)) {
+      aggMatch.customerId = new Types.ObjectId(query.customerId);
+    }
+
+    const [invoices, total, summaryAgg] = await Promise.all([
       Invoice.find(filter)
         .sort({ [sortField]: sortDir, _id: -1 })
         .skip(skip)
         .limit(limit),
       Invoice.countDocuments(filter),
+      Invoice.aggregate([
+        { $match: aggMatch },
+        {
+          $group: {
+            _id: null,
+            totalInvoices: { $sum: 1 },
+            eligibleFinalizedCount: {
+              $sum: { $cond: [{ $eq: ['$status', 'FINALIZED'] }, 1, 0] },
+            },
+            draftCount: {
+              $sum: { $cond: [{ $eq: ['$status', 'DRAFT'] }, 1, 0] },
+            },
+            cancelledCount: {
+              $sum: { $cond: [{ $eq: ['$status', 'CANCELLED'] }, 1, 0] },
+            },
+            totalInvoiceValueMinor: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$status', 'FINALIZED'] },
+                  { $ifNull: ['$totals.grandTotalMinor', 0] },
+                  0,
+                ],
+              },
+            },
+            totalGstChargedMinor: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$status', 'FINALIZED'] },
+                  { $ifNull: ['$totals.taxTotalMinor', 0] },
+                  0,
+                ],
+              },
+            },
+            outstandingAmountMinor: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$status', 'FINALIZED'] },
+                  { $max: [0, { $ifNull: ['$paymentSummary.dueAmountMinor', 0] }] },
+                  0,
+                ],
+              },
+            },
+            excessPaidMinor: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$status', 'FINALIZED'] },
+                  {
+                    $max: [
+                      0,
+                      {
+                        $subtract: [
+                          { $ifNull: ['$paymentSummary.paidAmountMinor', 0] },
+                          { $ifNull: ['$totals.grandTotalMinor', 0] },
+                        ],
+                      },
+                    ],
+                  },
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ]),
     ]);
+
+    const rawSummary = summaryAgg[0] || {
+      totalInvoices: 0,
+      eligibleFinalizedCount: 0,
+      draftCount: 0,
+      cancelledCount: 0,
+      totalInvoiceValueMinor: 0,
+      totalGstChargedMinor: 0,
+      outstandingAmountMinor: 0,
+      excessPaidMinor: 0,
+    };
 
     return {
       invoices,
+      summary: {
+        totalInvoices: rawSummary.totalInvoices,
+        eligibleFinalizedCount: rawSummary.eligibleFinalizedCount,
+        draftCount: rawSummary.draftCount,
+        cancelledCount: rawSummary.cancelledCount,
+        totalInvoiceValueMinor: rawSummary.totalInvoiceValueMinor,
+        totalGstChargedMinor: rawSummary.totalGstChargedMinor,
+        outstandingAmountMinor: rawSummary.outstandingAmountMinor,
+        excessPaidMinor: rawSummary.excessPaidMinor,
+      },
       pagination: {
         page,
         limit,
@@ -2004,121 +2210,175 @@ export class GstInvoiceService {
       };
     }
 
-    // Finalized edit: preserve historical businessSnapshot, assetSnapshot, and invoiceNumber; optimistic concurrency guard on revisionNumber
-    const nextRevisionNumber = currentRevisionNumber + 1;
-    const existingHistoryEntry = buildDocumentHistoryEntry(invoice.document?.pdf);
-    const updatedDocumentHistory = mergeDocumentHistory(invoice.document?.history, existingHistoryEntry);
+    // Finalized edit: preserve historical businessSnapshot, assetSnapshot, and invoiceNumber; optimistic concurrency + lock fencing + optional ACID transaction
+    return this.withInvoicePaymentLock(businessId, invoice._id.toString(), async ({ operationId }) => {
+      const { result } = await executeWithOptionalTransaction(async (session) => {
+        await this.assertAndRenewPaymentLock(businessId, invoice._id, operationId, session);
 
-    const updatedFinalized = await Invoice.findOneAndUpdate(
-      {
-        _id: invoice._id,
-        businessId,
-        invoiceType: 'GST',
-        status: 'FINALIZED',
-        revisionNumber: currentRevisionNumber,
-      },
-      {
-        $set: {
-          invoiceDate,
-          dueDate,
-          customerId: nextCustomerId,
-          customerSnapshot: nextCustomerSnapshot,
-          placeOfSupply: nextPlaceOfSupply,
-          supplyType: nextSupplyType,
-          selectedBankAccountId: nextSelectedBankAccountId,
-          bankAccountSnapshot: nextBankSnapshot || undefined,
-          items: dbItems,
-          totals: calcResult.totals,
-          gstMetadata: calcResult.gstMetadata,
-          amountInWords: calcResult.amountInWords,
-          paymentTerms: nextPaymentTerms,
-          termsAndConditions: nextTermsAndConditions,
-          notes: nextNotes,
-          paymentSummary: nextPaymentSummary,
+        const latestQuery = Invoice.findOne({
+          _id: invoice._id,
+          businessId,
+          invoiceType: 'GST',
+        });
+        if (session) latestQuery.session(session);
+        const latestLocked = await latestQuery;
+        if (!latestLocked || latestLocked.status !== 'FINALIZED') {
+          throw new AppError('GST invoice is no longer finalized', 409, 'CONFLICT');
+        }
+        const lockedRev = latestLocked.revisionNumber || 1;
+        if (lockedRev !== currentRevisionNumber) {
+          throw new AppError(
+            `Concurrent modification detected on GST invoice. Expected revision ${currentRevisionNumber}, current revision is ${lockedRev}.`,
+            409,
+            'REVISION_CONFLICT',
+            { expectedRevisionNumber: currentRevisionNumber, currentRevisionNumber: lockedRev }
+          );
+        }
+
+        const nextRevisionNumber = lockedRev + 1;
+        const existingHistoryEntry = buildDocumentHistoryEntry(latestLocked.document?.pdf);
+        const updatedDocumentHistory = mergeDocumentHistory(latestLocked.document?.history, existingHistoryEntry);
+
+        const paymentsQuery = Payment.find({
+          businessId,
+          invoiceId: latestLocked._id,
+          status: 'CONFIRMED',
+        });
+        if (session) paymentsQuery.session(session);
+        const lockedPayments = await paymentsQuery;
+
+        const lockedPaidMinor = lockedPayments.reduce((sum, p) => sum + p.amountMinor, 0);
+        const computedSummary = buildPaymentSummary(calcResult.totals.grandTotalMinor, lockedPaidMinor);
+        let editWarning = warning;
+        if (lockedPaidMinor > calcResult.totals.grandTotalMinor) {
+          editWarning = `Updated invoice total (₹${(calcResult.totals.grandTotalMinor / 100).toFixed(2)}) is less than already confirmed payments (₹${(lockedPaidMinor / 100).toFixed(2)}). Excess paid: ₹${((lockedPaidMinor - calcResult.totals.grandTotalMinor) / 100).toFixed(2)}.`;
+        }
+
+        const updatedFinalized = await Invoice.findOneAndUpdate(
+          {
+            _id: latestLocked._id,
+            businessId,
+            invoiceType: 'GST',
+            status: 'FINALIZED',
+            revisionNumber: lockedRev,
+            'paymentOperation.operationId': operationId,
+            'paymentOperation.lockExpiresAt': { $gt: new Date() },
+          },
+          {
+            $set: {
+              invoiceDate,
+              dueDate,
+              customerId: nextCustomerId,
+              customerSnapshot: nextCustomerSnapshot,
+              placeOfSupply: nextPlaceOfSupply,
+              supplyType: nextSupplyType,
+              selectedBankAccountId: nextSelectedBankAccountId,
+              bankAccountSnapshot: nextBankSnapshot || undefined,
+              items: dbItems,
+              totals: calcResult.totals,
+              gstMetadata: calcResult.gstMetadata,
+              amountInWords: calcResult.amountInWords,
+              paymentTerms: nextPaymentTerms,
+              termsAndConditions: nextTermsAndConditions,
+              notes: nextNotes,
+              paymentSummary: computedSummary,
+              revisionNumber: nextRevisionNumber,
+              'document.snapshot.status': 'NOT_GENERATED',
+              'document.snapshot.errorMessage': null,
+              'document.pdf.status': 'NOT_GENERATED',
+              'document.pdf.errorMessage': null,
+              'document.history': updatedDocumentHistory,
+            },
+          },
+          { new: true, runValidators: true, session: session || undefined }
+        );
+
+        if (!updatedFinalized) {
+          throw new AppError(
+            'Concurrent modification or expired lock detected on GST invoice. Refresh and retry with the latest revisionNumber.',
+            409,
+            'REVISION_CONFLICT'
+          );
+        }
+
+        const reconciled = await reconcileInvoicePaymentSummary(businessId, updatedFinalized._id, {
+          session,
+          paymentOperationId: operationId,
+        });
+        updatedFinalized.paymentSummary = reconciled.paymentSummary;
+        if (reconciled.paymentSummary.paidAmountMinor > reconciled.grandTotalMinor) {
+          editWarning = `Updated invoice total (₹${(reconciled.grandTotalMinor / 100).toFixed(2)}) is less than already confirmed payments (₹${(reconciled.paymentSummary.paidAmountMinor / 100).toFixed(2)}). Excess paid: ₹${((reconciled.paymentSummary.paidAmountMinor - reconciled.grandTotalMinor) / 100).toFixed(2)}.`;
+        }
+
+        const diff = summarizeChanges({
+          oldSnapshot: oldSnapshotObj,
+          newInvoiceDate: invoiceDate,
+          oldGrandTotalMinor,
+          newGrandTotalMinor: calcResult.totals.grandTotalMinor,
+          customerChanged:
+            customerChanged ||
+            JSON.stringify(oldSnapshotObj.customerSnapshot) !== JSON.stringify(nextCustomerSnapshot),
+          posChanged,
+          itemsUpdated: Boolean(updates.items),
+          bankChanged,
+          notesChanged:
+            (updates.notes !== undefined && updates.notes !== oldSnapshotObj.notes) ||
+            updates.termsAndConditions !== undefined,
+          paymentTermsChanged: updates.paymentTerms !== undefined && updates.paymentTerms !== oldSnapshotObj.paymentTerms,
+        });
+
+        await createRevisionIdempotently(
+          {
+            businessId,
+            invoiceId: updatedFinalized._id,
+            revisionNumber: nextRevisionNumber,
+            action: 'EDITED',
+            summary: updates.revisionReason || diff.summary,
+            changes: diff.changes,
+            snapshot: updatedFinalized.toObject(),
+            totals: updatedFinalized.totals,
+            actorId,
+            actorName,
+          },
+          session
+        );
+
+        await recordAuditLogSafely(
+          {
+            businessId,
+            actorId,
+            action: 'GST_INVOICE_UPDATED',
+            entity: 'INVOICE',
+            entityId: updatedFinalized._id,
+            eventKey: `GST_INVOICE_UPDATED:${updatedFinalized._id.toString()}:rev:${nextRevisionNumber}`,
+            previousState: {
+              revisionNumber: lockedRev,
+              grandTotalMinor: oldGrandTotalMinor,
+            },
+            newState: {
+              revisionNumber: nextRevisionNumber,
+              grandTotalMinor: updatedFinalized.totals.grandTotalMinor,
+              paymentSummary: updatedFinalized.paymentSummary,
+            },
+            metadata: {
+              invoiceNumber: updatedFinalized.invoiceNumber,
+              changes: diff.changes,
+              warning: editWarning || null,
+              operationId,
+            },
+          },
+          session
+        );
+
+        return {
+          invoice: updatedFinalized,
           revisionNumber: nextRevisionNumber,
-          'document.snapshot.status': 'NOT_GENERATED',
-          'document.snapshot.errorMessage': null,
-          'document.pdf.status': 'NOT_GENERATED',
-          'document.pdf.errorMessage': null,
-          'document.history': updatedDocumentHistory,
-        },
-      },
-      { new: true, runValidators: true }
-    );
+          warning: editWarning,
+        };
+      });
 
-    if (!updatedFinalized) {
-      throw new AppError(
-        'Concurrent modification detected on GST invoice. Refresh and retry with the latest revisionNumber.',
-        409,
-        'REVISION_CONFLICT'
-      );
-    }
-
-    // Reconcile payment summary cleanly against concurrent payments
-    const reconciled = await reconcileInvoicePaymentSummary(businessId, updatedFinalized._id);
-    updatedFinalized.paymentSummary = reconciled.paymentSummary;
-    if (reconciled.paymentSummary.paidAmountMinor > reconciled.grandTotalMinor) {
-      warning = `Updated invoice total (₹${(reconciled.grandTotalMinor / 100).toFixed(2)}) is less than already confirmed payments (₹${(reconciled.paymentSummary.paidAmountMinor / 100).toFixed(2)}). Excess paid: ₹${((reconciled.paymentSummary.paidAmountMinor - reconciled.grandTotalMinor) / 100).toFixed(2)}.`;
-    }
-
-    const diff = summarizeChanges({
-      oldSnapshot: oldSnapshotObj,
-      newInvoiceDate: invoiceDate,
-      oldGrandTotalMinor,
-      newGrandTotalMinor: calcResult.totals.grandTotalMinor,
-      customerChanged:
-        customerChanged ||
-        JSON.stringify(oldSnapshotObj.customerSnapshot) !== JSON.stringify(nextCustomerSnapshot),
-      posChanged,
-      itemsUpdated: Boolean(updates.items),
-      bankChanged,
-      notesChanged:
-        (updates.notes !== undefined && updates.notes !== oldSnapshotObj.notes) ||
-        updates.termsAndConditions !== undefined,
-      paymentTermsChanged: updates.paymentTerms !== undefined && updates.paymentTerms !== oldSnapshotObj.paymentTerms,
+      return result;
     });
-
-    await createRevisionIdempotently({
-      businessId,
-      invoiceId: updatedFinalized._id,
-      revisionNumber: nextRevisionNumber,
-      action: 'EDITED',
-      summary: updates.revisionReason || diff.summary,
-      changes: diff.changes,
-      snapshot: updatedFinalized.toObject(),
-      totals: updatedFinalized.totals,
-      actorId,
-      actorName,
-    });
-
-    await AuditLog.create({
-      businessId,
-      actorId,
-      action: 'GST_INVOICE_UPDATED',
-      entity: 'INVOICE',
-      entityId: updatedFinalized._id,
-      previousState: {
-        revisionNumber: currentRevisionNumber,
-        grandTotalMinor: oldGrandTotalMinor,
-      },
-      newState: {
-        revisionNumber: nextRevisionNumber,
-        grandTotalMinor: updatedFinalized.totals.grandTotalMinor,
-        paymentSummary: updatedFinalized.paymentSummary,
-      },
-      metadata: {
-        invoiceNumber: updatedFinalized.invoiceNumber,
-        changes: diff.changes,
-        warning: warning || null,
-      },
-      timestamp: new Date(),
-    });
-
-    return {
-      invoice: updatedFinalized,
-      revisionNumber: nextRevisionNumber,
-      warning,
-    };
   }
 
   public static async deleteGstDraft(businessId: string, actorId: Types.ObjectId | string, invoiceId: string) {
@@ -2161,6 +2421,179 @@ export class GstInvoiceService {
       throw new AppError('Cannot delete a finalized or cancelled GST invoice', 400, 'CANNOT_DELETE_NON_DRAFT');
     }
     throw new AppError('Cannot delete GST draft while finalization is in progress', 409, 'GST_FINALIZATION_IN_PROGRESS');
+  }
+
+  /**
+   * Verifies that the current worker still owns an unexpired finalization lock before executing
+   * non-idempotent / multi-collection side effects (sequence allocation, initial payment, revision).
+   */
+  public static async assertFinalizationLockOwnership(
+    businessId: string,
+    invoiceId: Types.ObjectId | string,
+    operationId: string,
+    session?: ClientSession | null
+  ): Promise<void> {
+    const query = Invoice.exists({
+      _id: invoiceId,
+      businessId,
+      invoiceType: 'GST',
+      status: 'DRAFT',
+      'finalizationOperation.state': 'IN_PROGRESS',
+      'finalizationOperation.operationId': operationId,
+      'finalizationOperation.lockExpiresAt': { $gt: new Date() },
+    });
+    if (session) query.session(session);
+    const owned = await query;
+    if (!owned) {
+      throw new AppError(
+        'Finalization operation lock expired or was superseded by another worker. Retry finalization safely.',
+        409,
+        'GST_FINALIZATION_LOCK_LOST'
+      );
+    }
+  }
+
+  /**
+   * Verifies that the current worker still owns an unexpired payment lock on this GST invoice
+   * and atomically renews the lease window before performing mutations.
+   */
+  public static async assertAndRenewPaymentLock(
+    businessId: string,
+    invoiceId: Types.ObjectId | string,
+    operationId: string,
+    session?: ClientSession | null
+  ): Promise<IInvoice> {
+    const now = new Date();
+    const renewedExpiresAt = new Date(now.getTime() + PAYMENT_LOCK_TTL_MS);
+    const locked = await Invoice.findOneAndUpdate(
+      {
+        _id: invoiceId,
+        businessId,
+        invoiceType: 'GST',
+        'paymentOperation.operationId': operationId,
+        'paymentOperation.lockExpiresAt': { $gt: now },
+      },
+      { $set: { 'paymentOperation.lockExpiresAt': renewedExpiresAt } },
+      { new: true, session: session || undefined }
+    );
+    if (!locked) {
+      throw new AppError(
+        'Payment operation lock expired or was superseded by another worker. Retry safely.',
+        409,
+        'GST_PAYMENT_LOCK_LOST'
+      );
+    }
+    return locked;
+  }
+
+  /**
+   * Persists allocatedInvoiceNumber on the draft invoice fenced by operationId and unexpired lock
+   * so stale workers cannot overwrite checkpoints owned by newer workers.
+   */
+  public static async persistFinalizationAllocationCheckpoint(
+    businessId: string,
+    invoiceId: Types.ObjectId | string,
+    operationId: string,
+    invoiceNumber: string,
+    session?: ClientSession | null
+  ): Promise<void> {
+    const res = await Invoice.updateOne(
+      {
+        _id: invoiceId,
+        businessId,
+        invoiceType: 'GST',
+        status: 'DRAFT',
+        'finalizationOperation.operationId': operationId,
+        'finalizationOperation.lockExpiresAt': { $gt: new Date() },
+      },
+      { $set: { 'finalizationOperation.allocatedInvoiceNumber': invoiceNumber } },
+      session ? { session } : undefined
+    );
+    if (res.matchedCount !== 1) {
+      throw new AppError(
+        'Finalization lock ownership changed before allocated invoice number checkpoint could be saved.',
+        409,
+        'GST_FINALIZATION_LOCK_LOST'
+      );
+    }
+  }
+
+  /**
+   * Acquires an atomic, fenced per-invoice lock for payment recording, reversal, and finalized edits
+   * so concurrent payments, reversals, and total edits serialize cleanly without double-payment races.
+   */
+  public static async withInvoicePaymentLock<T>(
+    businessId: string,
+    invoiceId: string,
+    fn: (lockContext: { operationId: string }) => Promise<T>
+  ): Promise<T> {
+    const operationId = crypto.randomUUID();
+    const maxAttempts = 25;
+    let acquired: IInvoice | null = null;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const now = new Date();
+      const lockExpiresAt = new Date(now.getTime() + PAYMENT_LOCK_TTL_MS);
+
+      acquired = await Invoice.findOneAndUpdate(
+        {
+          _id: invoiceId,
+          businessId,
+          invoiceType: 'GST',
+          $or: [
+            { paymentOperation: { $exists: false } },
+            { paymentOperation: null },
+            { 'paymentOperation.lockExpiresAt': null },
+            { 'paymentOperation.lockExpiresAt': { $lt: now } },
+          ],
+        },
+        {
+          $set: {
+            'paymentOperation.operationId': operationId,
+            'paymentOperation.startedAt': now,
+            'paymentOperation.lockExpiresAt': lockExpiresAt,
+          },
+        },
+        { new: true }
+      );
+
+      if (acquired) {
+        break;
+      }
+
+      const existing = await Invoice.findOne({ _id: invoiceId, businessId }).select('invoiceType');
+      if (!existing) {
+        throw new AppError('GST invoice not found', 404, 'NOT_FOUND');
+      }
+      if (existing.invoiceType !== 'GST') {
+        throw new AppError('Requested invoice is not a GST invoice', 400, 'INVALID_INVOICE_TYPE');
+      }
+
+      const backoffMs = 20 + Math.floor(Math.random() * 35);
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    }
+
+    if (!acquired) {
+      throw new AppError(
+        'Another payment or bill update is currently in progress for this GST invoice. Please retry.',
+        409,
+        'CONCURRENT_PAYMENT_IN_PROGRESS'
+      );
+    }
+
+    try {
+      return await fn({ operationId });
+    } finally {
+      await Invoice.updateOne(
+        { _id: invoiceId, businessId, 'paymentOperation.operationId': operationId },
+        {
+          $set: {
+            'paymentOperation.operationId': null,
+            'paymentOperation.lockExpiresAt': null,
+          },
+        }
+      ).catch(() => {});
+    }
   }
 
   public static async finalizeGstInvoice(
@@ -2285,55 +2718,6 @@ export class GstInvoiceService {
         validateAccount: true,
       });
 
-      // 3. Allocate or honor custom GST invoice number atomically
-      let finalInvoiceNumber = lockedDraft.finalizationOperation?.allocatedInvoiceNumber || null;
-      if (!finalInvoiceNumber) {
-        const requestedCustomRaw =
-          input.customInvoiceNumber !== undefined
-            ? input.customInvoiceNumber
-            : lockedDraft.gstMetadata?.preferredInvoiceNumber ?? null;
-
-        let useAtomicAllocation = true;
-        if (requestedCustomRaw && String(requestedCustomRaw).trim() !== '') {
-          const normalizedCustom = normalizeCustomGstInvoiceNumber(String(requestedCustomRaw));
-          let peekedNext: string | null = null;
-          try {
-            const peek = await GstNumberingService.peekNextNumber({ businessId });
-            peekedNext = peek.invoiceNumber;
-          } catch {
-            peekedNext = null;
-          }
-
-          if (!peekedNext || normalizedCustom !== peekedNext) {
-            const conflict = await findConflictingGstInvoiceNumber(
-              businessId,
-              normalizedCustom,
-              lockedDraft._id.toString()
-            );
-            if (conflict) {
-              throw new AppError(
-                `GST invoice number ${normalizedCustom} is already in use. Please choose another number.`,
-                409,
-                'INVOICE_NUMBER_ALREADY_EXISTS'
-              );
-            }
-            useAtomicAllocation = false;
-            finalInvoiceNumber = normalizedCustom;
-          }
-        }
-
-        if (useAtomicAllocation) {
-          const allocated = await GstNumberingService.allocateNextNumber({ businessId });
-          finalInvoiceNumber = allocated.invoiceNumber;
-        }
-
-        // Immediately checkpoint allocated number so retry after crash never skips/doubles numbers
-        await Invoice.updateOne(
-          { _id: lockedDraft._id, businessId, 'finalizationOperation.operationId': operationId },
-          { $set: { 'finalizationOperation.allocatedInvoiceNumber': finalInvoiceNumber } }
-        );
-      }
-
       const financialYear = deriveIndianFinancialYear(lockedDraft.invoiceDate);
       const businessSnapshot = buildBusinessSnapshot(
         business,
@@ -2343,198 +2727,333 @@ export class GstInvoiceService {
       );
       const dbItems = toDbCalculatedItems(calcResult.items);
 
-      // 4. Create initial payment idempotently if paid/partial
-      let createdOrRecoveredPayment: any = null;
-      if (paymentPlan.hasInitialPayment) {
-        const paymentIdemKey = `FINALIZE_INITIAL_${lockedDraft._id.toString()}`;
-        const existingInitialPayment = await Payment.findOne({
-          businessId,
-          invoiceId: lockedDraft._id,
-          idempotencyKey: paymentIdemKey,
-        });
+      // 3..7 Execute ALL financially relevant finalization writes inside an atomic MongoDB transaction
+      // when connected to a Replica Set / mongos, or with lock-fenced checkpoints + safe recovery on standalone.
+      const { result: finalizationOutcome } = await executeWithOptionalTransaction(async (session) => {
+        // Renew & verify lock ownership FIRST inside tx to hold an exclusive document lock on the draft
+        const fencedDraft = await Invoice.findOneAndUpdate(
+          {
+            _id: lockedDraft._id,
+            businessId,
+            invoiceType: 'GST',
+            status: 'DRAFT',
+            'finalizationOperation.state': 'IN_PROGRESS',
+            'finalizationOperation.operationId': operationId,
+            'finalizationOperation.lockExpiresAt': { $gt: new Date() },
+          },
+          {
+            $set: {
+              'finalizationOperation.lockExpiresAt': new Date(Date.now() + LOCK_TTL_MS),
+            },
+          },
+          { new: true, session: session || undefined }
+        );
+        if (!fencedDraft) {
+          throw new AppError(
+            'Finalization operation lock expired or was superseded by another worker. Retry finalization safely.',
+            409,
+            'GST_FINALIZATION_LOCK_LOST'
+          );
+        }
 
-        if (existingInitialPayment) {
-          createdOrRecoveredPayment = existingInitialPayment;
-        } else {
-          try {
-            createdOrRecoveredPayment = await Payment.create({
-              businessId,
-              invoiceId: lockedDraft._id,
-              amountMinor: paymentPlan.amountMinor,
-              currency: 'INR',
-              method: paymentPlan.method,
-              paymentAccountId: paymentPlan.resolvedPaymentAccountId,
-              paymentAccountSnapshot: paymentPlan.paymentAccountSnapshot,
-              referenceNumber: paymentPlan.referenceNumber,
-              chequeDetails:
-                paymentPlan.method === 'CHEQUE'
-                  ? {
-                      chequeNumber: paymentPlan.referenceNumber,
-                      chequeDate: paymentPlan.paidAt,
-                      bankName: null,
-                      status: 'RECEIVED',
-                    }
-                  : null,
-              proof: paymentPlan.proof,
-              paidAt: paymentPlan.paidAt,
-              notes: paymentPlan.notes,
-              idempotencyKey: paymentIdemKey,
-              recordedBy: actorId,
-              status: 'CONFIRMED',
-            });
-          } catch (payErr: any) {
-            if (payErr.code === 11000) {
-              createdOrRecoveredPayment = await Payment.findOne({
+        // 3. Allocate or honor custom GST invoice number atomically (inside tx if RS)
+        let finalInvoiceNumber = fencedDraft.finalizationOperation?.allocatedInvoiceNumber || null;
+        if (!finalInvoiceNumber) {
+          const requestedCustomRaw =
+            input.customInvoiceNumber !== undefined
+              ? input.customInvoiceNumber
+              : fencedDraft.gstMetadata?.preferredInvoiceNumber ?? null;
+
+          let useAtomicAllocation = true;
+          if (requestedCustomRaw && String(requestedCustomRaw).trim() !== '') {
+            const normalizedCustom = normalizeCustomGstInvoiceNumber(String(requestedCustomRaw));
+            let peekedNext: string | null = null;
+            try {
+              const peek = await GstNumberingService.peekNextNumber({ businessId, session });
+              peekedNext = peek.invoiceNumber;
+            } catch {
+              peekedNext = null;
+            }
+
+            if (!peekedNext || normalizedCustom !== peekedNext) {
+              const conflict = await findConflictingGstInvoiceNumber(
                 businessId,
-                invoiceId: lockedDraft._id,
-                idempotencyKey: paymentIdemKey,
-              });
-            } else {
-              throw payErr;
+                normalizedCustom,
+                lockedDraft._id.toString(),
+                session
+              );
+              if (conflict) {
+                throw new AppError(
+                  `GST invoice number ${normalizedCustom} is already in use. Please choose another number.`,
+                  409,
+                  'INVOICE_NUMBER_ALREADY_EXISTS'
+                );
+              }
+              useAtomicAllocation = false;
+              finalInvoiceNumber = normalizedCustom;
+            }
+          }
+
+          if (useAtomicAllocation) {
+            const allocated = await GstNumberingService.allocateNextNumber({ businessId, session });
+            finalInvoiceNumber = allocated.invoiceNumber;
+          }
+
+          await this.persistFinalizationAllocationCheckpoint(
+            businessId,
+            lockedDraft._id,
+            operationId,
+            finalInvoiceNumber!,
+            session
+          );
+        }
+
+        // 4. Create initial payment idempotently if paid/partial (fenced by active lock ownership)
+        let createdOrRecoveredPayment: any = null;
+        let newlyCreatedPaymentInThisCall = false;
+        const paymentIdemKey = `FINALIZE_INITIAL_${lockedDraft._id.toString()}`;
+        if (paymentPlan.hasInitialPayment) {
+          await this.assertFinalizationLockOwnership(businessId, lockedDraft._id, operationId, session);
+          const existingPayQuery = Payment.findOne({
+            businessId,
+            invoiceId: lockedDraft._id,
+            idempotencyKey: paymentIdemKey,
+          });
+          if (session) existingPayQuery.session(session);
+          const existingInitialPayment = await existingPayQuery;
+
+          if (existingInitialPayment) {
+            createdOrRecoveredPayment = existingInitialPayment;
+          } else {
+            try {
+              const createdDocs = await Payment.create(
+                [
+                  {
+                    businessId,
+                    invoiceId: lockedDraft._id,
+                    amountMinor: paymentPlan.amountMinor,
+                    currency: 'INR',
+                    method: paymentPlan.method,
+                    paymentAccountId: paymentPlan.resolvedPaymentAccountId,
+                    paymentAccountSnapshot: paymentPlan.paymentAccountSnapshot,
+                    referenceNumber: paymentPlan.referenceNumber,
+                    chequeDetails:
+                      paymentPlan.method === 'CHEQUE'
+                        ? {
+                            chequeNumber: paymentPlan.referenceNumber,
+                            chequeDate: paymentPlan.paidAt,
+                            bankName: null,
+                            status: 'RECEIVED',
+                          }
+                        : null,
+                    proof: paymentPlan.proof,
+                    paidAt: paymentPlan.paidAt,
+                    notes: paymentPlan.notes,
+                    idempotencyKey: paymentIdemKey,
+                    recordedBy: actorId,
+                    status: 'CONFIRMED',
+                  },
+                ],
+                session ? { session } : undefined
+              );
+              createdOrRecoveredPayment = createdDocs[0];
+              newlyCreatedPaymentInThisCall = true;
+            } catch (payErr: any) {
+              if (payErr.code === 11000) {
+                const retryFind = Payment.findOne({
+                  businessId,
+                  invoiceId: lockedDraft._id,
+                  idempotencyKey: paymentIdemKey,
+                });
+                if (session) retryFind.session(session);
+                createdOrRecoveredPayment = await retryFind;
+              } else {
+                throw payErr;
+              }
             }
           }
         }
-      }
 
-      const finalizedPayments = await Payment.find({
-        businessId,
-        invoiceId: lockedDraft._id,
-        status: 'CONFIRMED',
-      });
-      const totalPaidMinor = finalizedPayments.reduce((s, p) => s + p.amountMinor, 0);
-      const paymentSummary = buildPaymentSummary(calcResult.totals.grandTotalMinor, totalPaidMinor);
-      const finalizedAt = new Date();
-
-      const snapshotForRevision = {
-        ...(lockedDraft.toObject ? lockedDraft.toObject() : lockedDraft),
-        invoiceNumber: finalInvoiceNumber,
-        financialYear,
-        status: 'FINALIZED',
-        customerId: customer ? customer._id : lockedDraft.customerId,
-        customerSnapshot,
-        businessSnapshot,
-        assetSnapshot,
-        placeOfSupply,
-        supplyType,
-        selectedBankAccountId,
-        bankAccountSnapshot,
-        items: dbItems,
-        totals: calcResult.totals,
-        gstMetadata: calcResult.gstMetadata,
-        amountInWords: calcResult.amountInWords,
-        paymentSummary,
-        finalizedBy: actorId,
-        finalizedAt,
-        revisionNumber: 1,
-      };
-
-      // 5. Create Revision 1 idempotently BEFORE or alongside flipping invoice status
-      await createRevisionIdempotently({
-        businessId,
-        invoiceId: lockedDraft._id,
-        revisionNumber: 1,
-        action: 'FINALIZED',
-        summary: `GST Invoice finalized as ${finalInvoiceNumber}`,
-        changes: ['GST invoice finalized'],
-        snapshot: snapshotForRevision,
-        totals: calcResult.totals,
-        actorId,
-        actorName,
-      });
-
-      // 6. Atomically transition invoice to FINALIZED
-      const finalizedInvoice = await Invoice.findOneAndUpdate(
-        {
-          _id: lockedDraft._id,
+        const finalizedPaymentsQuery = Payment.find({
           businessId,
-          invoiceType: 'GST',
-          status: 'DRAFT',
-          'finalizationOperation.operationId': operationId,
-        },
-        {
-          $set: {
-            invoiceNumber: finalInvoiceNumber,
-            financialYear,
-            status: 'FINALIZED',
-            customerId: customer ? customer._id : lockedDraft.customerId,
-            customerSnapshot,
-            businessSnapshot,
-            assetSnapshot,
-            placeOfSupply,
-            supplyType,
-            selectedBankAccountId,
-            bankAccountSnapshot: bankAccountSnapshot || undefined,
-            items: dbItems,
-            totals: calcResult.totals,
-            gstMetadata: calcResult.gstMetadata,
-            amountInWords: calcResult.amountInWords,
-            draftPaymentDetails: null,
-            paymentSummary,
-            finalizedBy: actorId,
-            finalizedAt,
-            revisionNumber: 1,
-            'document.snapshot.status': 'NOT_GENERATED',
-            'document.pdf.status': 'NOT_GENERATED',
-            'finalizationOperation.state': 'COMPLETED',
-            'finalizationOperation.allocatedInvoiceNumber': finalInvoiceNumber,
-            'finalizationOperation.completedAt': finalizedAt,
-            'finalizationOperation.lockExpiresAt': null,
-            'finalizationOperation.errorMessage': null,
-          },
-        },
-        { new: true, runValidators: true }
-      );
+          invoiceId: lockedDraft._id,
+          status: 'CONFIRMED',
+        });
+        if (session) finalizedPaymentsQuery.session(session);
+        const finalizedPayments = await finalizedPaymentsQuery;
+        const totalPaidMinor = finalizedPayments.reduce((s, p) => s + p.amountMinor, 0);
+        const paymentSummary = buildPaymentSummary(calcResult.totals.grandTotalMinor, totalPaidMinor);
+        const finalizedAt = new Date();
 
-      if (!finalizedInvoice) {
-        throw new AppError('Failed to finalize GST invoice due to concurrent state change', 409, 'CONFLICT');
-      }
-
-      // 7. Write Audit Logs
-      await AuditLog.create({
-        businessId,
-        actorId,
-        action: 'GST_INVOICE_FINALIZED',
-        entity: 'INVOICE',
-        entityId: finalizedInvoice._id,
-        previousState: { status: 'DRAFT' },
-        newState: {
-          status: 'FINALIZED',
+        const snapshotForRevision = {
+          ...(lockedDraft.toObject ? lockedDraft.toObject() : lockedDraft),
           invoiceNumber: finalInvoiceNumber,
           financialYear,
+          status: 'FINALIZED',
+          customerId: customer ? customer._id : lockedDraft.customerId,
+          customerSnapshot,
+          businessSnapshot,
+          assetSnapshot,
+          placeOfSupply,
           supplyType,
-          paymentSummary: finalizedInvoice.paymentSummary,
-        },
-        metadata: { invoiceNumber: finalInvoiceNumber, operationId },
-        timestamp: new Date(),
+          selectedBankAccountId,
+          bankAccountSnapshot,
+          items: dbItems,
+          totals: calcResult.totals,
+          gstMetadata: calcResult.gstMetadata,
+          amountInWords: calcResult.amountInWords,
+          paymentSummary,
+          finalizedBy: actorId,
+          finalizedAt,
+          revisionNumber: 1,
+        };
+
+        // 5. Verify lock ownership and create Revision 1 idempotently BEFORE flipping invoice status
+        try {
+          await this.assertFinalizationLockOwnership(businessId, lockedDraft._id, operationId, session);
+        } catch (lockErr) {
+          if (!session && newlyCreatedPaymentInThisCall && createdOrRecoveredPayment) {
+            await Payment.deleteOne({
+              _id: createdOrRecoveredPayment._id,
+              businessId,
+              invoiceId: lockedDraft._id,
+              idempotencyKey: paymentIdemKey,
+            }).catch(() => {});
+          }
+          throw lockErr;
+        }
+
+        await createRevisionIdempotently(
+          {
+            businessId,
+            invoiceId: lockedDraft._id,
+            revisionNumber: 1,
+            action: 'FINALIZED',
+            summary: `GST Invoice finalized as ${finalInvoiceNumber}`,
+            changes: ['GST invoice finalized'],
+            snapshot: snapshotForRevision,
+            totals: calcResult.totals,
+            actorId,
+            actorName,
+          },
+          session
+        );
+
+        // 6. Atomically transition invoice to FINALIZED fenced by BOTH operationId AND unexpired lockExpiresAt
+        const finalizedInvoice = await Invoice.findOneAndUpdate(
+          {
+            _id: lockedDraft._id,
+            businessId,
+            invoiceType: 'GST',
+            status: 'DRAFT',
+            'finalizationOperation.operationId': operationId,
+            'finalizationOperation.lockExpiresAt': { $gt: new Date() },
+          },
+          {
+            $set: {
+              invoiceNumber: finalInvoiceNumber,
+              financialYear,
+              status: 'FINALIZED',
+              customerId: customer ? customer._id : lockedDraft.customerId,
+              customerSnapshot,
+              businessSnapshot,
+              assetSnapshot,
+              placeOfSupply,
+              supplyType,
+              selectedBankAccountId,
+              bankAccountSnapshot: bankAccountSnapshot || undefined,
+              items: dbItems,
+              totals: calcResult.totals,
+              gstMetadata: calcResult.gstMetadata,
+              amountInWords: calcResult.amountInWords,
+              draftPaymentDetails: null,
+              paymentSummary,
+              finalizedBy: actorId,
+              finalizedAt,
+              revisionNumber: 1,
+              'document.snapshot.status': 'NOT_GENERATED',
+              'document.pdf.status': 'NOT_GENERATED',
+              'finalizationOperation.state': 'COMPLETED',
+              'finalizationOperation.allocatedInvoiceNumber': finalInvoiceNumber,
+              'finalizationOperation.completedAt': finalizedAt,
+              'finalizationOperation.lockExpiresAt': null,
+              'finalizationOperation.errorMessage': null,
+            },
+          },
+          { new: true, runValidators: true, session: session || undefined }
+        );
+
+        if (!finalizedInvoice) {
+          if (!session && newlyCreatedPaymentInThisCall && createdOrRecoveredPayment) {
+            await Payment.deleteOne({
+              _id: createdOrRecoveredPayment._id,
+              businessId,
+              invoiceId: lockedDraft._id,
+              idempotencyKey: paymentIdemKey,
+            }).catch(() => {});
+          }
+          throw new AppError(
+            'Finalization lock ownership was lost or invoice state changed concurrently',
+            409,
+            'GST_FINALIZATION_LOCK_LOST'
+          );
+        }
+
+        // 7. Write Audit Logs (atomic inside tx on RS; idempotent deduplicated via eventKey on standalone)
+        await recordAuditLogSafely(
+          {
+            businessId,
+            actorId,
+            action: 'GST_INVOICE_FINALIZED',
+            entity: 'INVOICE',
+            entityId: finalizedInvoice._id,
+            eventKey: `GST_INVOICE_FINALIZED:${finalizedInvoice._id.toString()}`,
+            previousState: { status: 'DRAFT' },
+            newState: {
+              status: 'FINALIZED',
+              invoiceNumber: finalInvoiceNumber,
+              financialYear,
+              supplyType,
+              paymentSummary: finalizedInvoice.paymentSummary,
+            },
+            metadata: { invoiceNumber: finalInvoiceNumber, operationId },
+          },
+          session
+        );
+
+        if (createdOrRecoveredPayment) {
+          await recordAuditLogSafely(
+            {
+              businessId,
+              actorId,
+              action: 'PAYMENT_CREATED',
+              entity: 'PAYMENT',
+              entityId: createdOrRecoveredPayment._id,
+              eventKey: `PAYMENT_CREATED:${createdOrRecoveredPayment._id.toString()}`,
+              previousState: null,
+              newState: {
+                status: 'CONFIRMED',
+                amountMinor: createdOrRecoveredPayment.amountMinor,
+                method: createdOrRecoveredPayment.method,
+                accountSnapshot: createdOrRecoveredPayment.paymentAccountSnapshot,
+              },
+              metadata: {
+                invoiceId: finalizedInvoice._id,
+                invoiceNumber: finalInvoiceNumber,
+                isInitialPayment: true,
+              },
+            },
+            session
+          );
+        }
+
+        return {
+          invoice: finalizedInvoice,
+          preview: this.buildGstPreviewDto(finalizedInvoice),
+        };
       });
 
-      if (createdOrRecoveredPayment) {
-        await AuditLog.create({
-          businessId,
-          actorId,
-          action: 'PAYMENT_CREATED',
-          entity: 'PAYMENT',
-          entityId: createdOrRecoveredPayment._id,
-          previousState: null,
-          newState: {
-            status: 'CONFIRMED',
-            amountMinor: createdOrRecoveredPayment.amountMinor,
-            method: createdOrRecoveredPayment.method,
-            accountSnapshot: createdOrRecoveredPayment.paymentAccountSnapshot,
-          },
-          metadata: {
-            invoiceId: finalizedInvoice._id,
-            invoiceNumber: finalInvoiceNumber,
-            isInitialPayment: true,
-          },
-          timestamp: new Date(),
-        });
-      }
-
-      return {
-        invoice: finalizedInvoice,
-        preview: this.buildGstPreviewDto(finalizedInvoice),
-      };
+      return finalizationOutcome;
     } catch (err: any) {
       // Release lock as FAILED while preserving any already-checkpointed allocatedInvoiceNumber
       await Invoice.updateOne(
@@ -2585,84 +3104,116 @@ export class GstInvoiceService {
       throw new AppError('Cannot cancel GST invoice while finalization is in progress', 409, 'GST_FINALIZATION_IN_PROGRESS');
     }
 
-    const previousStatus = existing.status;
-    const cancelledAt = new Date();
-    const nextRevisionNumber = previousStatus === 'FINALIZED' ? (existing.revisionNumber || 1) + 1 : existing.revisionNumber || 1;
-    const existingHistoryEntry =
-      previousStatus === 'FINALIZED' ? buildDocumentHistoryEntry(existing.document?.pdf) : null;
-    const updatedDocumentHistory = mergeDocumentHistory(existing.document?.history, existingHistoryEntry);
+    const executeCancel = async () => {
+      const { result } = await executeWithOptionalTransaction(async (session) => {
+        const currentQuery = Invoice.findOne({ _id: invoiceId, businessId, invoiceType: 'GST' });
+        if (session) currentQuery.session(session);
+        const latest = await currentQuery;
+        if (!latest) throw new AppError('GST invoice not found', 404, 'NOT_FOUND');
+        if (latest.status === 'CANCELLED') {
+          throw new AppError('GST invoice is already cancelled', 400, 'GST_INVOICE_ALREADY_CANCELLED');
+        }
+        if (
+          latest.status === 'DRAFT' &&
+          latest.finalizationOperation?.state === 'IN_PROGRESS' &&
+          latest.finalizationOperation.lockExpiresAt &&
+          new Date(latest.finalizationOperation.lockExpiresAt).getTime() > Date.now()
+        ) {
+          throw new AppError('Cannot cancel GST invoice while finalization is in progress', 409, 'GST_FINALIZATION_IN_PROGRESS');
+        }
 
-    const updated = await Invoice.findOneAndUpdate(
-      {
-        _id: invoiceId,
-        businessId,
-        invoiceType: 'GST',
-        status: previousStatus,
-      },
-      {
-        $set: {
-          status: 'CANCELLED',
-          cancelledBy: actorId,
-          cancelledAt,
-          cancellationReason: trimmedReason,
-          revisionNumber: nextRevisionNumber,
-          ...(previousStatus === 'FINALIZED'
-            ? {
-                'document.snapshot.status': 'NOT_GENERATED',
-                'document.snapshot.errorMessage': null,
-                'document.pdf.status': 'NOT_GENERATED',
-                'document.pdf.errorMessage': null,
-                'document.history': updatedDocumentHistory,
-              }
-            : {}),
-        },
-      },
-      { new: true }
-    );
+        const previousStatus = latest.status;
+        const cancelledAt = new Date();
+        const nextRevisionNumber = previousStatus === 'FINALIZED' ? (latest.revisionNumber || 1) + 1 : latest.revisionNumber || 1;
+        const existingHistoryEntry =
+          previousStatus === 'FINALIZED' ? buildDocumentHistoryEntry(latest.document?.pdf) : null;
+        const updatedDocumentHistory = mergeDocumentHistory(latest.document?.history, existingHistoryEntry);
 
-    if (!updated) {
-      throw new AppError('GST invoice state changed concurrently during cancellation', 409, 'CONFLICT');
-    }
+        const updated = await Invoice.findOneAndUpdate(
+          {
+            _id: invoiceId,
+            businessId,
+            invoiceType: 'GST',
+            status: previousStatus,
+          },
+          {
+            $set: {
+              status: 'CANCELLED',
+              cancelledBy: actorId,
+              cancelledAt,
+              cancellationReason: trimmedReason,
+              revisionNumber: nextRevisionNumber,
+              ...(previousStatus === 'FINALIZED'
+                ? {
+                    'document.snapshot.status': 'NOT_GENERATED',
+                    'document.snapshot.errorMessage': null,
+                    'document.pdf.status': 'NOT_GENERATED',
+                    'document.pdf.errorMessage': null,
+                    'document.history': updatedDocumentHistory,
+                  }
+                : {}),
+            },
+          },
+          { new: true, session: session || undefined }
+        );
 
-    if (previousStatus === 'FINALIZED') {
-      await createRevisionIdempotently({
-        businessId,
-        invoiceId: updated._id,
-        revisionNumber: nextRevisionNumber,
-        action: 'CANCELLED',
-        summary: `GST Invoice cancelled: ${trimmedReason}`,
-        changes: [`Invoice cancelled (${trimmedReason})`],
-        snapshot: updated.toObject(),
-        totals: updated.totals,
-        actorId,
-        actorName,
+        if (!updated) {
+          throw new AppError('GST invoice state changed concurrently during cancellation', 409, 'CONFLICT');
+        }
+
+        if (previousStatus === 'FINALIZED') {
+          await createRevisionIdempotently(
+            {
+              businessId,
+              invoiceId: updated._id,
+              revisionNumber: nextRevisionNumber,
+              action: 'CANCELLED',
+              summary: `GST Invoice cancelled: ${trimmedReason}`,
+              changes: [`Invoice cancelled (${trimmedReason})`],
+              snapshot: updated.toObject(),
+              totals: updated.totals,
+              actorId,
+              actorName,
+            },
+            session
+          );
+        }
+
+        await recordAuditLogSafely(
+          {
+            businessId,
+            actorId,
+            action: 'GST_INVOICE_CANCELLED',
+            entity: 'INVOICE',
+            entityId: updated._id,
+            eventKey: `GST_INVOICE_CANCELLED:${updated._id.toString()}`,
+            previousState: { status: previousStatus },
+            newState: { status: 'CANCELLED', cancellationReason: trimmedReason },
+            metadata: {
+              invoiceNumber: updated.invoiceNumber,
+              reason: trimmedReason,
+            },
+          },
+          session
+        );
+
+        return {
+          invoice: {
+            id: updated._id.toString(),
+            invoiceNumber: updated.invoiceNumber,
+            status: updated.status,
+            cancellationReason: updated.cancellationReason,
+            cancelledAt: updated.cancelledAt,
+          },
+        };
       });
-    }
-
-    await AuditLog.create({
-      businessId,
-      actorId,
-      action: 'GST_INVOICE_CANCELLED',
-      entity: 'INVOICE',
-      entityId: updated._id,
-      previousState: { status: previousStatus },
-      newState: { status: 'CANCELLED', cancellationReason: trimmedReason },
-      metadata: {
-        invoiceNumber: updated.invoiceNumber,
-        reason: trimmedReason,
-      },
-      timestamp: new Date(),
-    });
-
-    return {
-      invoice: {
-        id: updated._id.toString(),
-        invoiceNumber: updated.invoiceNumber,
-        status: updated.status,
-        cancellationReason: updated.cancellationReason,
-        cancelledAt: updated.cancelledAt,
-      },
+      return result;
     };
+
+    if (existing.status === 'FINALIZED') {
+      return this.withInvoicePaymentLock(businessId, invoiceId, () => executeCancel());
+    }
+    return executeCancel();
   }
 
   public static async getRevisions(businessId: string, invoiceId: string) {
@@ -2702,30 +3253,9 @@ export class GstInvoiceService {
       notes?: string | null;
     }
   ) {
-    const invoice = await this.getGstInvoiceById(businessId, invoiceId);
-    if (invoice.status !== 'FINALIZED') {
-      throw new AppError('Payments can only be recorded for finalized GST invoices', 400, 'BAD_REQUEST');
-    }
-
     const parsedAmountMinor = Math.round(Number(body.amountMinor));
     if (!Number.isSafeInteger(parsedAmountMinor) || parsedAmountMinor <= 0) {
       throw new AppError('Payment amount must be a positive integer in paise', 400, 'BAD_REQUEST');
-    }
-
-    const confirmedPayments = await Payment.find({
-      businessId,
-      invoiceId: invoice._id,
-      status: 'CONFIRMED',
-    });
-    const currentPaidMinor = confirmedPayments.reduce((sum, p) => sum + p.amountMinor, 0);
-    const remainingDueMinor = invoice.totals.grandTotalMinor - currentPaidMinor;
-
-    if (parsedAmountMinor > remainingDueMinor) {
-      throw new AppError(
-        `Payment amount ${parsedAmountMinor} paise exceeds remaining due amount ${Math.max(0, remainingDueMinor)} paise`,
-        400,
-        'PAYMENT_EXCEEDS_DUE'
-      );
     }
 
     const method = body.method || 'CASH';
@@ -2735,72 +3265,127 @@ export class GstInvoiceService {
       paymentAccountId: body.paymentAccountId || null,
     });
 
-    const structuredChequeDetails =
-      method === 'CHEQUE'
-        ? {
-            chequeNumber: body.chequeDetails?.chequeNumber
-              ? String(body.chequeDetails.chequeNumber).trim()
-              : body.referenceNumber
-              ? String(body.referenceNumber).trim()
-              : null,
-            chequeDate: body.chequeDetails?.chequeDate
-              ? new Date(body.chequeDetails.chequeDate)
-              : body.paidAt
-              ? new Date(body.paidAt)
-              : new Date(),
-            bankName: body.chequeDetails?.bankName ? String(body.chequeDetails.bankName).trim() : null,
-            status: body.chequeDetails?.status || 'RECEIVED',
+    return this.withInvoicePaymentLock(businessId, invoiceId, async ({ operationId }) => {
+      const { result } = await executeWithOptionalTransaction(async (session) => {
+        const invoice = await this.assertAndRenewPaymentLock(businessId, invoiceId, operationId, session);
+        if (invoice.status !== 'FINALIZED') {
+          throw new AppError('Payments can only be recorded for finalized GST invoices', 400, 'BAD_REQUEST');
+        }
+
+        const payQuery = Payment.find({
+          businessId,
+          invoiceId: invoice._id,
+          status: 'CONFIRMED',
+        });
+        if (session) payQuery.session(session);
+        const confirmedPayments = await payQuery;
+
+        const currentPaidMinor = confirmedPayments.reduce((sum, p) => sum + p.amountMinor, 0);
+        const remainingDueMinor = invoice.totals.grandTotalMinor - currentPaidMinor;
+
+        if (parsedAmountMinor > remainingDueMinor) {
+          throw new AppError(
+            `Payment amount ${parsedAmountMinor} paise exceeds remaining due amount ${Math.max(0, remainingDueMinor)} paise`,
+            400,
+            'PAYMENT_EXCEEDS_DUE'
+          );
+        }
+
+        const structuredChequeDetails =
+          method === 'CHEQUE'
+            ? {
+                chequeNumber: body.chequeDetails?.chequeNumber
+                  ? String(body.chequeDetails.chequeNumber).trim()
+                  : body.referenceNumber
+                  ? String(body.referenceNumber).trim()
+                  : null,
+                chequeDate: body.chequeDetails?.chequeDate
+                  ? new Date(body.chequeDetails.chequeDate)
+                  : body.paidAt
+                  ? new Date(body.paidAt)
+                  : new Date(),
+                bankName: body.chequeDetails?.bankName ? String(body.chequeDetails.bankName).trim() : null,
+                status: body.chequeDetails?.status || 'RECEIVED',
+              }
+            : null;
+
+        const structuredProof =
+          body.proof && body.proof.secureUrl
+            ? {
+                publicId: body.proof.publicId || null,
+                secureUrl: body.proof.secureUrl,
+                format: body.proof.format || null,
+                fileType: body.proof.fileType || null,
+                uploadedAt: body.proof.uploadedAt ? new Date(body.proof.uploadedAt) : new Date(),
+              }
+            : null;
+
+        // Re-verify active fence immediately prior to payment insertion on standalone mode
+        if (!session) {
+          await this.assertAndRenewPaymentLock(businessId, invoiceId, operationId, null);
+        }
+
+        const createdPayments = await Payment.create(
+          [
+            {
+              businessId,
+              invoiceId: invoice._id,
+              amountMinor: parsedAmountMinor,
+              currency: 'INR',
+              method,
+              paymentAccountId: resolvedPaymentAccountId,
+              paymentAccountSnapshot,
+              referenceNumber: body.referenceNumber ? String(body.referenceNumber).trim() : null,
+              chequeDetails: structuredChequeDetails,
+              proof: structuredProof,
+              paidAt: body.paidAt ? new Date(body.paidAt) : new Date(),
+              notes: body.notes ? String(body.notes).trim() : null,
+              recordedBy: actorId,
+              status: 'CONFIRMED',
+            },
+          ],
+          session ? { session } : undefined
+        );
+        const payment = createdPayments[0];
+
+        let paymentSummary;
+        try {
+          ({ paymentSummary } = await reconcileInvoicePaymentSummary(businessId, invoice._id, {
+            session,
+            paymentOperationId: operationId,
+          }));
+        } catch (err: any) {
+          // On standalone without tx, compensate inserted payment if lock ownership expired mid-flight
+          if (!session && err?.errorCode === 'GST_PAYMENT_LOCK_LOST') {
+            await Payment.deleteOne({ _id: payment._id, businessId, invoiceId: invoice._id }).catch(() => {});
           }
-        : null;
+          throw err;
+        }
 
-    const structuredProof =
-      body.proof && body.proof.secureUrl
-        ? {
-            publicId: body.proof.publicId || null,
-            secureUrl: body.proof.secureUrl,
-            format: body.proof.format || null,
-            fileType: body.proof.fileType || null,
-            uploadedAt: body.proof.uploadedAt ? new Date(body.proof.uploadedAt) : new Date(),
-          }
-        : null;
+        await recordAuditLogSafely(
+          {
+            businessId,
+            actorId,
+            action: 'PAYMENT_CREATED',
+            entity: 'PAYMENT',
+            entityId: payment._id,
+            eventKey: `PAYMENT_CREATED:${payment._id.toString()}`,
+            previousState: null,
+            newState: {
+              status: 'CONFIRMED',
+              amountMinor: parsedAmountMinor,
+              method,
+              accountSnapshot: paymentAccountSnapshot,
+            },
+            metadata: { invoiceId: invoice._id, invoiceNumber: invoice.invoiceNumber, operationId },
+          },
+          session
+        );
 
-    const payment = await Payment.create({
-      businessId,
-      invoiceId: invoice._id,
-      amountMinor: parsedAmountMinor,
-      currency: 'INR',
-      method,
-      paymentAccountId: resolvedPaymentAccountId,
-      paymentAccountSnapshot,
-      referenceNumber: body.referenceNumber ? String(body.referenceNumber).trim() : null,
-      chequeDetails: structuredChequeDetails,
-      proof: structuredProof,
-      paidAt: body.paidAt ? new Date(body.paidAt) : new Date(),
-      notes: body.notes ? String(body.notes).trim() : null,
-      recordedBy: actorId,
-      status: 'CONFIRMED',
+        return { payment, paymentSummary };
+      });
+      return result;
     });
-
-    const { paymentSummary } = await reconcileInvoicePaymentSummary(businessId, invoice._id);
-
-    await AuditLog.create({
-      businessId,
-      actorId,
-      action: 'PAYMENT_CREATED',
-      entity: 'PAYMENT',
-      entityId: payment._id,
-      previousState: null,
-      newState: {
-        status: 'CONFIRMED',
-        amountMinor: parsedAmountMinor,
-        method,
-        accountSnapshot: paymentAccountSnapshot,
-      },
-      metadata: { invoiceId: invoice._id, invoiceNumber: invoice.invoiceNumber },
-      timestamp: new Date(),
-    });
-
-    return { payment, paymentSummary };
   }
 
   public static async reversePayment(
@@ -2810,41 +3395,131 @@ export class GstInvoiceService {
     paymentId: string,
     reason?: string
   ) {
-    const invoice = await this.getGstInvoiceById(businessId, invoiceId);
+    return this.withInvoicePaymentLock(businessId, invoiceId, async ({ operationId }) => {
+      const { result } = await executeWithOptionalTransaction(async (session) => {
+        const invoice = await this.assertAndRenewPaymentLock(businessId, invoiceId, operationId, session);
 
-    const payment = await Payment.findOneAndUpdate(
+        const payment = await Payment.findOneAndUpdate(
+          { _id: paymentId, invoiceId: invoice._id, businessId, status: 'CONFIRMED' },
+          { $set: { status: 'REVERSED' } },
+          { new: true, session: session || undefined }
+        );
+
+        if (!payment) {
+          const existingQ = Payment.findOne({ _id: paymentId, invoiceId: invoice._id, businessId });
+          if (session) existingQ.session(session);
+          const existing = await existingQ;
+          if (!existing) {
+            throw new AppError('Payment record not found', 404, 'NOT_FOUND');
+          }
+          throw new AppError('Payment is already reversed', 400, 'BAD_REQUEST');
+        }
+
+        let paymentSummary;
+        try {
+          ({ paymentSummary } = await reconcileInvoicePaymentSummary(businessId, invoice._id, {
+            session,
+            paymentOperationId: operationId,
+          }));
+        } catch (err: any) {
+          if (!session && err?.errorCode === 'GST_PAYMENT_LOCK_LOST') {
+            await Payment.updateOne(
+              { _id: payment._id, businessId, invoiceId: invoice._id, status: 'REVERSED' },
+              { $set: { status: 'CONFIRMED' } }
+            ).catch(() => {});
+          }
+          throw err;
+        }
+
+        await recordAuditLogSafely(
+          {
+            businessId,
+            actorId,
+            action: 'PAYMENT_REVERSED',
+            entity: 'PAYMENT',
+            entityId: payment._id,
+            eventKey: `PAYMENT_REVERSED:${payment._id.toString()}`,
+            previousState: { status: 'CONFIRMED' },
+            newState: { status: 'REVERSED' },
+            metadata: {
+              invoiceId: invoice._id,
+              invoiceNumber: invoice.invoiceNumber,
+              reason: reason?.trim() || null,
+              operationId,
+            },
+          },
+          session
+        );
+
+        return { payment, paymentSummary };
+      });
+      return result;
+    });
+  }
+
+  public static async attachPaymentProof(
+    businessId: string,
+    actorId: Types.ObjectId | string,
+    invoiceId: string,
+    paymentId: string,
+    proofInput: {
+      publicId?: string | null;
+      secureUrl: string;
+      format?: string | null;
+      fileType?: string | null;
+      uploadedAt?: string | Date | null;
+    }
+  ) {
+    const invoice = await this.getGstInvoiceById(businessId, invoiceId);
+    if (invoice.status === 'DRAFT') {
+      throw new AppError('Cannot attach payment proof to a draft GST invoice', 400, 'BAD_REQUEST');
+    }
+
+    const rawUrl = String(proofInput?.secureUrl || '').trim();
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+      throw new AppError('A valid persisted payment proof HTTPS URL is required', 400, 'BAD_REQUEST');
+    }
+
+    const structuredProof = {
+      publicId: proofInput.publicId ? String(proofInput.publicId).trim() : null,
+      secureUrl: rawUrl,
+      format: proofInput.format ? String(proofInput.format).trim() : null,
+      fileType: proofInput.fileType ? String(proofInput.fileType).trim() : null,
+      uploadedAt: proofInput.uploadedAt ? new Date(proofInput.uploadedAt) : new Date(),
+    };
+
+    const previousPayment = await Payment.findOneAndUpdate(
       { _id: paymentId, invoiceId: invoice._id, businessId, status: 'CONFIRMED' },
-      { $set: { status: 'REVERSED' } },
-      { new: true }
+      { $set: { proof: structuredProof } },
+      { new: false }
     );
 
-    if (!payment) {
+    if (!previousPayment) {
       const existing = await Payment.findOne({ _id: paymentId, invoiceId: invoice._id, businessId });
       if (!existing) {
         throw new AppError('Payment record not found', 404, 'NOT_FOUND');
       }
-      throw new AppError('Payment is already reversed', 400, 'BAD_REQUEST');
+      throw new AppError('Payment proof can only be attached to confirmed payments', 400, 'BAD_REQUEST');
     }
 
-    const { paymentSummary } = await reconcileInvoicePaymentSummary(businessId, invoice._id);
+    const updatedPayment = await Payment.findOne({ _id: paymentId, invoiceId: invoice._id, businessId });
 
-    await AuditLog.create({
+    await recordAuditLogSafely({
       businessId,
       actorId,
-      action: 'PAYMENT_REVERSED',
+      action: 'PAYMENT_PROOF_UPDATED',
       entity: 'PAYMENT',
-      entityId: payment._id,
-      previousState: { status: 'CONFIRMED' },
-      newState: { status: 'REVERSED' },
+      entityId: previousPayment._id,
+      eventKey: `PAYMENT_PROOF_UPDATED:${previousPayment._id.toString()}:${structuredProof.uploadedAt.getTime()}`,
+      previousState: { proof: previousPayment.proof || null },
+      newState: { proof: structuredProof },
       metadata: {
         invoiceId: invoice._id,
         invoiceNumber: invoice.invoiceNumber,
-        reason: reason?.trim() || null,
       },
-      timestamp: new Date(),
     });
 
-    return { payment, paymentSummary };
+    return { payment: updatedPayment };
   }
 
   public static async uploadPaymentProof(
@@ -2857,46 +3532,42 @@ export class GstInvoiceService {
       throw new AppError('No proof file provided', 400, 'BAD_REQUEST');
     }
 
-    const allowedMimeTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/pdf'];
-    if (!allowedMimeTypes.includes(file.mimetype)) {
-      throw new AppError('Invalid file format. Only PNG, JPG, WEBP, and PDF files are allowed.', 400, 'BAD_REQUEST');
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      throw new AppError('File size exceeds 5MB limit', 400, 'BAD_REQUEST');
-    }
-
-    const fileExt = file.originalname.split('.').pop()?.toLowerCase() || 'png';
+    const fileExt = validateProofFileMagicAndSize(file);
     let secureUrl = '';
     let publicId = '';
     let format = fileExt;
 
-    if (isCloudinaryConfigured) {
+    const shouldUseTestMockCloud =
+      process.env.NODE_ENV === 'test' && process.env.FORCE_REAL_CLOUDINARY !== 'true';
+
+    if (shouldUseTestMockCloud) {
+      publicId = `mock_proof_${businessId}_${invoice._id.toString()}_${Date.now()}`;
+      secureUrl = `https://res.cloudinary.com/mock-cloud/image/upload/v1/${publicId}.${fileExt}`;
+    } else if (isCloudinaryConfigured) {
       try {
         const resourceType = file.mimetype === 'application/pdf' ? 'raw' : 'image';
         const folderPath = `businesses/${businessId}/invoices/${invoice._id.toString()}/payments`;
         const result = await uploadPaymentProofBuffer(file.buffer, {
           folder: folderPath,
-          public_id: `proof_${Date.now()}`,
+          public_id: `proof_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
           resource_type: resourceType,
         });
         secureUrl = result.secure_url;
         publicId = result.public_id;
         format = result.format || fileExt;
       } catch (uploadErr: any) {
-        if (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test') {
-          publicId = `mock_proof_${businessId}_${invoice._id.toString()}_${Date.now()}`;
-          secureUrl = `https://res.cloudinary.com/mock-cloud/image/upload/v1/${publicId}.${fileExt}`;
-        } else {
-          throw new AppError(
-            `Failed to upload payment proof: ${uploadErr?.message || 'Unknown Cloudinary error'}`,
-            502,
-            'BAD_GATEWAY'
-          );
-        }
+        throw new AppError(
+          `Failed to upload payment proof to cloud storage: ${uploadErr?.message || 'Unknown Cloudinary error'}`,
+          502,
+          'UPLOAD_FAILED'
+        );
       }
     } else {
-      publicId = `mock_proof_${businessId}_${invoice._id.toString()}_${Date.now()}`;
-      secureUrl = `https://res.cloudinary.com/mock-cloud/image/upload/v1/${publicId}.${fileExt}`;
+      throw new AppError(
+        'Cloud payment proof storage is not configured. Configure Cloudinary credentials before uploading proofs.',
+        503,
+        'CLOUD_STORAGE_UNAVAILABLE'
+      );
     }
 
     return {

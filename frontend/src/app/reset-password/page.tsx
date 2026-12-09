@@ -26,8 +26,8 @@ function ResetPasswordForm() {
       return;
     }
 
-    if (password.length < 6) {
-      setErrorMsg('Password must be at least 6 characters long.');
+    if (password.length < 15) {
+      setErrorMsg('Password must be at least 15 characters long.');
       return;
     }
 
@@ -129,7 +129,7 @@ function ResetPasswordForm() {
         </div>
         <h1 className="text-2xl font-bold text-text-primary">Reset your password</h1>
         <p className="text-xs text-text-secondary mt-1.5 leading-relaxed">
-          Create a new secure password for your operator account (minimum 6 characters).
+          Create a new secure password for your operator account (minimum 15 characters).
         </p>
       </div>
 

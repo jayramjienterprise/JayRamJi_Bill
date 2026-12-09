@@ -1153,7 +1153,7 @@ export async function getInvoicePreviewData(req: Request, res: Response, next: N
 
 async function triggerBackgroundDocGen(businessId: string, invoiceId: string) {
   try {
-    const invoice = await Invoice.findById(invoiceId);
+    const invoice = await Invoice.findOne({ _id: invoiceId, businessId });
     if (!invoice) return;
     if (invoice.invoiceType === 'GST') return;
 

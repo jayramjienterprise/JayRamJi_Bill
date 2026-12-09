@@ -3,7 +3,56 @@ import mongoose from 'mongoose';
 import { Invoice } from '../../database/models/Invoice';
 import { Payment } from '../../database/models/Payment';
 import { Customer } from '../../database/models/Customer';
-import { resolveDateRange } from '../../utils/date-range';
+import { AppError } from '../../middleware/errorHandler';
+import { resolveDateRange, buildEmptyIstBuckets } from '../../utils/date-range';
+
+export type AnalyticsInvoiceScope = 'ALL' | 'NORMAL' | 'GST';
+
+function parseInvoiceScope(raw: unknown): AnalyticsInvoiceScope {
+  if (raw === undefined || raw === null || raw === '') return 'ALL';
+  const normalized = String(raw).trim().toUpperCase();
+  if (normalized === 'ALL' || normalized === 'NORMAL' || normalized === 'GST') {
+    return normalized;
+  }
+  throw new AppError(`Invalid invoiceScope parameter: ${raw}`, 400, 'INVALID_INVOICE_SCOPE');
+}
+
+function buildInvoiceScopeMatch(scope: AnalyticsInvoiceScope): Record<string, any> {
+  if (scope === 'GST') {
+    return { invoiceType: 'GST' };
+  }
+  if (scope === 'NORMAL') {
+    return { $or: [{ invoiceType: 'NORMAL' }, { invoiceType: { $exists: false } }] };
+  }
+  return {};
+}
+
+function buildPaymentScopeLookupStages(scope: AnalyticsInvoiceScope): any[] {
+  if (scope === 'ALL') return [];
+  return [
+    {
+      $lookup: {
+        from: 'invoices',
+        localField: 'invoiceId',
+        foreignField: '_id',
+        pipeline: [{ $project: { _id: 1, invoiceType: 1 } }],
+        as: '_scopedInvoice',
+      },
+    },
+    { $unwind: '$_scopedInvoice' },
+    {
+      $match:
+        scope === 'GST'
+          ? { '_scopedInvoice.invoiceType': 'GST' }
+          : {
+              $or: [
+                { '_scopedInvoice.invoiceType': 'NORMAL' },
+                { '_scopedInvoice.invoiceType': { $exists: false } },
+              ],
+            },
+    },
+  ];
+}
 
 /**
  * GET /api/analytics/overview
@@ -12,6 +61,10 @@ import { resolveDateRange } from '../../utils/date-range';
 export async function getAnalyticsOverview(req: Request, res: Response, next: NextFunction) {
   try {
     const bId = new mongoose.Types.ObjectId(req.businessId);
+    const invoiceScope = parseInvoiceScope(req.query.invoiceScope);
+    const invScopeMatch = buildInvoiceScopeMatch(invoiceScope);
+    const payScopeStages = buildPaymentScopeLookupStages(invoiceScope);
+
     const range = resolveDateRange({
       preset: req.query.preset as string,
       from: req.query.from as string,
@@ -19,7 +72,7 @@ export async function getAnalyticsOverview(req: Request, res: Response, next: Ne
       groupBy: req.query.groupBy as string,
     });
 
-    const { startDate, endDate, previousStartDate, previousEndDate } = range;
+    const { startDate, endExclusiveDate, previousStartDate, previousEndExclusiveDate } = range;
 
     // 1. Current Period Sales (Turnover & Orders)
     const currentSalesPromise = Invoice.aggregate([
@@ -27,7 +80,8 @@ export async function getAnalyticsOverview(req: Request, res: Response, next: Ne
         $match: {
           businessId: bId,
           status: 'FINALIZED',
-          invoiceDate: { $gte: startDate, $lte: endDate },
+          ...invScopeMatch,
+          invoiceDate: { $gte: startDate, $lt: endExclusiveDate },
         },
       },
       {
@@ -46,9 +100,10 @@ export async function getAnalyticsOverview(req: Request, res: Response, next: Ne
         $match: {
           businessId: bId,
           status: 'CONFIRMED',
-          paidAt: { $gte: startDate, $lte: endDate },
+          paidAt: { $gte: startDate, $lt: endExclusiveDate },
         },
       },
+      ...payScopeStages,
       {
         $group: {
           _id: null,
@@ -58,12 +113,13 @@ export async function getAnalyticsOverview(req: Request, res: Response, next: Ne
       },
     ]);
 
-    // 3. Current Outstanding across all finalized invoices
+    // 3. Current Outstanding across all finalized invoices in scope
     const outstandingPromise = Invoice.aggregate([
       {
         $match: {
           businessId: bId,
           status: 'FINALIZED',
+          ...invScopeMatch,
           'paymentSummary.dueAmountMinor': { $gt: 0 },
         },
       },
@@ -76,13 +132,14 @@ export async function getAnalyticsOverview(req: Request, res: Response, next: Ne
     ]);
 
     // 4. Previous Comparison Period Sales
-    const previousSalesPromise = previousStartDate && previousEndDate
+    const previousSalesPromise = previousStartDate && previousEndExclusiveDate
       ? Invoice.aggregate([
           {
             $match: {
               businessId: bId,
               status: 'FINALIZED',
-              invoiceDate: { $gte: previousStartDate, $lte: previousEndDate },
+              ...invScopeMatch,
+              invoiceDate: { $gte: previousStartDate, $lt: previousEndExclusiveDate },
             },
           },
           {
@@ -96,15 +153,16 @@ export async function getAnalyticsOverview(req: Request, res: Response, next: Ne
       : Promise.resolve([]);
 
     // 5. Previous Comparison Period Payments
-    const previousPaymentsPromise = previousStartDate && previousEndDate
+    const previousPaymentsPromise = previousStartDate && previousEndExclusiveDate
       ? Payment.aggregate([
           {
             $match: {
               businessId: bId,
               status: 'CONFIRMED',
-              paidAt: { $gte: previousStartDate, $lte: previousEndDate },
+              paidAt: { $gte: previousStartDate, $lt: previousEndExclusiveDate },
             },
           },
+          ...payScopeStages,
           {
             $group: {
               _id: null,
@@ -157,9 +215,11 @@ export async function getAnalyticsOverview(req: Request, res: Response, next: Ne
       success: true,
       data: {
         currency: 'INR',
+        invoiceScope,
+        timezone: 'Asia/Kolkata',
         dateRange: {
-          from: startDate.toISOString().split('T')[0],
-          to: endDate.toISOString().split('T')[0],
+          from: range.fromIst,
+          to: range.toIst,
           preset: range.preset,
           groupBy: range.groupBy,
         },
@@ -188,6 +248,30 @@ export async function getAnalyticsOverview(req: Request, res: Response, next: Ne
   }
 }
 
+function buildIstGroupIdExpr(fieldPath: string, groupBy: string): any {
+  if (groupBy === 'quarter') {
+    return {
+      $concat: [
+        { $toString: { $year: { date: fieldPath, timezone: 'Asia/Kolkata' } } },
+        '-Q',
+        {
+          $toString: {
+            $ceil: {
+              $divide: [{ $month: { date: fieldPath, timezone: 'Asia/Kolkata' } }, 3],
+            },
+          },
+        },
+      ],
+    };
+  }
+  let format = '%Y-%m-%d';
+  if (groupBy === 'hour') format = '%Y-%m-%d %H:00';
+  else if (groupBy === 'week') format = '%G-W%V';
+  else if (groupBy === 'month') format = '%Y-%m';
+  else if (groupBy === 'year') format = '%Y';
+  return { $dateToString: { format, date: fieldPath, timezone: 'Asia/Kolkata' } };
+}
+
 /**
  * GET /api/analytics/sales-trend
  * Adaptive time-series data for Sales vs Payments chart.
@@ -195,6 +279,10 @@ export async function getAnalyticsOverview(req: Request, res: Response, next: Ne
 export async function getSalesTrend(req: Request, res: Response, next: NextFunction) {
   try {
     const bId = new mongoose.Types.ObjectId(req.businessId);
+    const invoiceScope = parseInvoiceScope(req.query.invoiceScope);
+    const invScopeMatch = buildInvoiceScopeMatch(invoiceScope);
+    const payScopeStages = buildPaymentScopeLookupStages(invoiceScope);
+
     const range = resolveDateRange({
       preset: req.query.preset as string,
       from: req.query.from as string,
@@ -202,12 +290,9 @@ export async function getSalesTrend(req: Request, res: Response, next: NextFunct
       groupBy: req.query.groupBy as string,
     });
 
-    const { startDate, endDate, groupBy } = range;
-
-    let dateGroupFormat = '%Y-%m-%d';
-    if (groupBy === 'hour') dateGroupFormat = '%Y-%m-%d %H:00';
-    else if (groupBy === 'month') dateGroupFormat = '%Y-%m';
-    else if (groupBy === 'week') dateGroupFormat = '%Y-W%V';
+    const { startDate, endExclusiveDate, groupBy } = range;
+    const invoiceBucketExpr = buildIstGroupIdExpr('$invoiceDate', groupBy);
+    const paymentBucketExpr = buildIstGroupIdExpr('$paidAt', groupBy);
 
     const [salesTimeline, paymentsTimeline] = await Promise.all([
       Invoice.aggregate([
@@ -215,12 +300,13 @@ export async function getSalesTrend(req: Request, res: Response, next: NextFunct
           $match: {
             businessId: bId,
             status: 'FINALIZED',
-            invoiceDate: { $gte: startDate, $lte: endDate },
+            ...invScopeMatch,
+            invoiceDate: { $gte: startDate, $lt: endExclusiveDate },
           },
         },
         {
           $group: {
-            _id: { $dateToString: { format: dateGroupFormat, date: '$invoiceDate' } },
+            _id: invoiceBucketExpr,
             salesMinor: { $sum: '$totals.grandTotalMinor' },
             invoiceCount: { $sum: 1 },
           },
@@ -232,12 +318,13 @@ export async function getSalesTrend(req: Request, res: Response, next: NextFunct
           $match: {
             businessId: bId,
             status: 'CONFIRMED',
-            paidAt: { $gte: startDate, $lte: endDate },
+            paidAt: { $gte: startDate, $lt: endExclusiveDate },
           },
         },
+        ...payScopeStages,
         {
           $group: {
-            _id: { $dateToString: { format: dateGroupFormat, date: '$paidAt' } },
+            _id: paymentBucketExpr,
             receivedMinor: { $sum: '$amountMinor' },
             paymentCount: { $sum: 1 },
           },
@@ -246,16 +333,37 @@ export async function getSalesTrend(req: Request, res: Response, next: NextFunct
       ]),
     ]);
 
-    const timelineMap: Record<string, { period: string; dateLabel: string; salesMinor: number; receivedMinor: number; invoiceCount: number }> = {};
+    const timelineMap: Record<
+      string,
+      { period: string; dateLabel: string; salesMinor: number; receivedMinor: number; invoiceCount: number }
+    > = {};
+
+    if (!range.isAllTime && groupBy !== 'hour') {
+      const zeroBuckets = buildEmptyIstBuckets(startDate, endExclusiveDate, groupBy);
+      for (const b of zeroBuckets) {
+        timelineMap[b.period] = {
+          period: b.period,
+          dateLabel: b.dateLabel,
+          salesMinor: 0,
+          receivedMinor: 0,
+          invoiceCount: 0,
+        };
+      }
+    }
 
     salesTimeline.forEach((item) => {
-      timelineMap[item._id] = {
-        period: item._id,
-        dateLabel: item._id,
-        salesMinor: item.salesMinor,
-        receivedMinor: 0,
-        invoiceCount: item.invoiceCount,
-      };
+      if (!timelineMap[item._id]) {
+        timelineMap[item._id] = {
+          period: item._id,
+          dateLabel: item._id,
+          salesMinor: item.salesMinor,
+          receivedMinor: 0,
+          invoiceCount: item.invoiceCount,
+        };
+      } else {
+        timelineMap[item._id].salesMinor = item.salesMinor;
+        timelineMap[item._id].invoiceCount = item.invoiceCount;
+      }
     });
 
     paymentsTimeline.forEach((item) => {
@@ -278,6 +386,8 @@ export async function getSalesTrend(req: Request, res: Response, next: NextFunct
       success: true,
       data: {
         currency: 'INR',
+        invoiceScope,
+        timezone: 'Asia/Kolkata',
         groupBy,
         series,
       },
@@ -294,22 +404,26 @@ export async function getSalesTrend(req: Request, res: Response, next: NextFunct
 export async function getPaymentMethodAnalytics(req: Request, res: Response, next: NextFunction) {
   try {
     const bId = new mongoose.Types.ObjectId(req.businessId);
+    const invoiceScope = parseInvoiceScope(req.query.invoiceScope);
+    const payScopeStages = buildPaymentScopeLookupStages(invoiceScope);
+
     const range = resolveDateRange({
       preset: req.query.preset as string,
       from: req.query.from as string,
       to: req.query.to as string,
     });
 
-    const { startDate, endDate } = range;
+    const { startDate, endExclusiveDate } = range;
 
     const methodsResult = await Payment.aggregate([
       {
         $match: {
           businessId: bId,
           status: 'CONFIRMED',
-          paidAt: { $gte: startDate, $lte: endDate },
+          paidAt: { $gte: startDate, $lt: endExclusiveDate },
         },
       },
+      ...payScopeStages,
       {
         $group: {
           _id: '$method',
@@ -359,6 +473,7 @@ export async function getPaymentMethodAnalytics(req: Request, res: Response, nex
       success: true,
       data: {
         currency: 'INR',
+        invoiceScope,
         totalReceivedMinor,
         totalTransactions,
         methods,
@@ -378,22 +493,26 @@ export async function getPaymentMethodAnalytics(req: Request, res: Response, nex
 export async function getReceivingAccountsAnalytics(req: Request, res: Response, next: NextFunction) {
   try {
     const bId = new mongoose.Types.ObjectId(req.businessId);
+    const invoiceScope = parseInvoiceScope(req.query.invoiceScope);
+    const payScopeStages = buildPaymentScopeLookupStages(invoiceScope);
+
     const range = resolveDateRange({
       preset: req.query.preset as string,
       from: req.query.from as string,
       to: req.query.to as string,
     });
 
-    const { startDate, endDate } = range;
+    const { startDate, endExclusiveDate } = range;
 
     const accountsResult = await Payment.aggregate([
       {
         $match: {
           businessId: bId,
           status: 'CONFIRMED',
-          paidAt: { $gte: startDate, $lte: endDate },
+          paidAt: { $gte: startDate, $lt: endExclusiveDate },
         },
       },
+      ...payScopeStages,
       {
         $group: {
           _id: {
@@ -423,6 +542,7 @@ export async function getReceivingAccountsAnalytics(req: Request, res: Response,
       success: true,
       data: {
         currency: 'INR',
+        invoiceScope,
         totalReceivedMinor,
         accounts,
       },
@@ -439,13 +559,16 @@ export async function getReceivingAccountsAnalytics(req: Request, res: Response,
 export async function getCustomerAnalytics(req: Request, res: Response, next: NextFunction) {
   try {
     const bId = new mongoose.Types.ObjectId(req.businessId);
+    const invoiceScope = parseInvoiceScope(req.query.invoiceScope);
+    const invScopeMatch = buildInvoiceScopeMatch(invoiceScope);
+
     const range = resolveDateRange({
       preset: req.query.preset as string,
       from: req.query.from as string,
       to: req.query.to as string,
     });
 
-    const { startDate, endDate } = range;
+    const { startDate, endExclusiveDate } = range;
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string) || 20));
     const sortBy = (req.query.sortBy as string) || 'sales'; // 'sales' | 'orders' | 'outstanding'
 
@@ -459,7 +582,8 @@ export async function getCustomerAnalytics(req: Request, res: Response, next: Ne
           $match: {
             businessId: bId,
             status: 'FINALIZED',
-            invoiceDate: { $gte: startDate, $lte: endDate },
+            ...invScopeMatch,
+            invoiceDate: { $gte: startDate, $lt: endExclusiveDate },
           },
         },
         {
@@ -492,6 +616,7 @@ export async function getCustomerAnalytics(req: Request, res: Response, next: Ne
       success: true,
       data: {
         currency: 'INR',
+        invoiceScope,
         totalRegisteredCustomers: totalCustomersCount,
         activeInPeriod: customers.length,
         customers,
@@ -509,13 +634,16 @@ export async function getCustomerAnalytics(req: Request, res: Response, next: Ne
 export async function getProductAnalytics(req: Request, res: Response, next: NextFunction) {
   try {
     const bId = new mongoose.Types.ObjectId(req.businessId);
+    const invoiceScope = parseInvoiceScope(req.query.invoiceScope);
+    const invScopeMatch = buildInvoiceScopeMatch(invoiceScope);
+
     const range = resolveDateRange({
       preset: req.query.preset as string,
       from: req.query.from as string,
       to: req.query.to as string,
     });
 
-    const { startDate, endDate } = range;
+    const { startDate, endExclusiveDate } = range;
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string) || 20));
     const sortBy = (req.query.sortBy as string) || 'revenue'; // 'revenue' | 'quantity' | 'orders'
 
@@ -528,7 +656,8 @@ export async function getProductAnalytics(req: Request, res: Response, next: Nex
         $match: {
           businessId: bId,
           status: 'FINALIZED',
-          invoiceDate: { $gte: startDate, $lte: endDate },
+          ...invScopeMatch,
+          invoiceDate: { $gte: startDate, $lt: endExclusiveDate },
         },
       },
       { $unwind: '$items' },
@@ -552,7 +681,8 @@ export async function getProductAnalytics(req: Request, res: Response, next: Nex
         $match: {
           businessId: bId,
           status: 'FINALIZED',
-          invoiceDate: { $gte: startDate, $lte: endDate },
+          ...invScopeMatch,
+          invoiceDate: { $gte: startDate, $lt: endExclusiveDate },
         },
       },
       {
@@ -579,6 +709,7 @@ export async function getProductAnalytics(req: Request, res: Response, next: Nex
       success: true,
       data: {
         currency: 'INR',
+        invoiceScope,
         totalTurnoverMinor,
         products,
       },
@@ -595,6 +726,8 @@ export async function getProductAnalytics(req: Request, res: Response, next: Nex
 export async function getOutstandingAnalytics(req: Request, res: Response, next: NextFunction) {
   try {
     const bId = new mongoose.Types.ObjectId(req.businessId);
+    const invoiceScope = parseInvoiceScope(req.query.invoiceScope);
+    const invScopeMatch = buildInvoiceScopeMatch(invoiceScope);
 
     const [breakdownResult, topOutstandingCustomersResult] = await Promise.all([
       Invoice.aggregate([
@@ -602,6 +735,7 @@ export async function getOutstandingAnalytics(req: Request, res: Response, next:
           $match: {
             businessId: bId,
             status: 'FINALIZED',
+            ...invScopeMatch,
             'paymentSummary.dueAmountMinor': { $gt: 0 },
           },
         },
@@ -618,6 +752,7 @@ export async function getOutstandingAnalytics(req: Request, res: Response, next:
           $match: {
             businessId: bId,
             status: 'FINALIZED',
+            ...invScopeMatch,
             'paymentSummary.dueAmountMinor': { $gt: 0 },
           },
         },
@@ -668,6 +803,7 @@ export async function getOutstandingAnalytics(req: Request, res: Response, next:
       success: true,
       data: {
         currency: 'INR',
+        invoiceScope,
         totalOutstandingMinor,
         outstandingInvoiceCount,
         outstandingCustomerCount: topCustomers.length,

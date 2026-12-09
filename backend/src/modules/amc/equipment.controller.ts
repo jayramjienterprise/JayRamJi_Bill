@@ -159,8 +159,11 @@ export async function updateEquipment(req: Request, res: Response, next: NextFun
       updatePayload.installationDate = validated.installationDate ? new Date(validated.installationDate) : null;
     }
 
-    const updated = await CustomerAcEquipment.findByIdAndUpdate(id, updatePayload, { new: true })
-      .populate('customerId', 'name contact address taxProfile');
+    const updated = await CustomerAcEquipment.findOneAndUpdate(
+      { _id: id, businessId, active: true },
+      updatePayload,
+      { new: true }
+    ).populate('customerId', 'name contact address taxProfile');
 
     res.status(200).json({
       success: true,

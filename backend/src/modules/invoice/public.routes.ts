@@ -4,12 +4,13 @@ import {
   downloadPublicInvoicePdf,
   downloadPublicInvoicePng,
 } from './public.controller';
+import { publicShareRateLimiter, publicPdfRateLimiter } from '../../middleware/rateLimiter';
 
 const router = Router();
 
-router.get('/:token', getPublicInvoice);
-router.get('/:token/pdf', downloadPublicInvoicePdf);
-router.get('/:token/png', downloadPublicInvoicePng);
-router.get('/:token/download', downloadPublicInvoicePdf);
+router.get('/:token', publicShareRateLimiter, getPublicInvoice);
+router.get('/:token/pdf', publicPdfRateLimiter, downloadPublicInvoicePdf);
+router.get('/:token/png', publicPdfRateLimiter, downloadPublicInvoicePng);
+router.get('/:token/download', publicPdfRateLimiter, downloadPublicInvoicePdf);
 
 export default router;

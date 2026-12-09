@@ -1,15 +1,19 @@
+import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
-import bcrypt from 'bcrypt';
+import { Types } from 'mongoose';
 import { z } from 'zod';
 import { AmcServiceVisit } from '../../database/models/AmcServiceVisit';
 import { AmcContract } from '../../database/models/AmcContract';
 import { Product } from '../../database/models/Product';
-import { User } from '../../database/models/User';
+import { AmcTechnician } from '../../database/models/AmcTechnician';
+import { Business } from '../../database/models/Business';
 import { InventoryTransaction } from '../../database/models/InventoryTransaction';
 import { AmcQuotation } from '../../database/models/AmcQuotation';
 import { InvoiceSequence } from '../../database/models/InvoiceSequence';
 import { AmcCoverageEngine } from '../../services/AmcCoverageEngine';
 import { BusinessMember } from '../../database/models/BusinessMember';
+import { emailService } from '../../services/EmailService';
+import { env } from '../../config/env';
 import { AppError } from '../../middleware/errorHandler';
 
 const checklistSchema = z.object({
@@ -42,6 +46,91 @@ const completeJobCardSchema = z.object({
   refrigerantType: z.string().nullable().optional(),
   isPipingDamageLeak: z.boolean().default(false),
 });
+
+async function hydrateVisitTechnicians(businessId: any, visitOrVisits: any): Promise<any> {
+  if (!visitOrVisits) return visitOrVisits;
+  const isArray = Array.isArray(visitOrVisits);
+  const docs = (isArray ? visitOrVisits : [visitOrVisits]).map((doc) =>
+    doc && typeof doc.toObject === 'function' ? doc.toObject() : { ...doc }
+  );
+
+  const techIds = Array.from(
+    new Set(
+      docs
+        .map((d) => {
+          const raw = d?.technicianId;
+          if (!raw) return null;
+          return typeof raw === 'object' && raw._id ? String(raw._id) : String(raw);
+        })
+        .filter((id): id is string => Boolean(id && Types.ObjectId.isValid(id)))
+    )
+  );
+
+  if (techIds.length > 0) {
+    const [profiles, members] = await Promise.all([
+      AmcTechnician.find({ _id: { $in: techIds }, businessId }).lean(),
+      BusinessMember.find({ businessId, userId: { $in: techIds } })
+        .populate('userId', 'name email phone')
+        .lean(),
+    ]);
+
+    const techMap = new Map<string, any>();
+    for (const m of members as any[]) {
+      if (!m.userId?._id) continue;
+      const meta = m.technicianProfile || {};
+      techMap.set(String(m.userId._id), {
+        _id: m.userId._id,
+        name: meta.displayName || m.userId.name,
+        email: meta.email !== undefined && meta.email !== null ? meta.email : m.userId.email,
+        phone: meta.phone !== undefined && meta.phone !== null ? meta.phone : m.userId.phone,
+        specialization: meta.specialization || null,
+        source: 'BUSINESS_MEMBER',
+      });
+    }
+    for (const p of profiles as any[]) {
+      techMap.set(String(p._id), {
+        _id: p._id,
+        name: p.name,
+        email: p.email,
+        phone: p.phone,
+        specialization: p.specialization || null,
+        source: 'TECHNICIAN_PROFILE',
+      });
+    }
+
+    for (const d of docs) {
+      if (!d.technicianId) continue;
+      const rawId =
+        typeof d.technicianId === 'object' && d.technicianId._id
+          ? String(d.technicianId._id)
+          : String(d.technicianId);
+      d.technicianId = techMap.get(rawId) || null;
+    }
+  }
+
+  return isArray ? docs : docs[0];
+}
+
+async function resolveBusinessTechnician(
+  businessId: any,
+  technicianId: string
+): Promise<{ id: Types.ObjectId; source: 'TECHNICIAN_PROFILE' | 'BUSINESS_MEMBER' }> {
+  if (!Types.ObjectId.isValid(technicianId)) {
+    throw new AppError('Invalid technician identifier', 400, 'INVALID_TECHNICIAN_ID');
+  }
+
+  const profile = await AmcTechnician.findOne({ _id: technicianId, businessId, active: true });
+  if (profile) {
+    return { id: profile._id as Types.ObjectId, source: 'TECHNICIAN_PROFILE' };
+  }
+
+  const member = await BusinessMember.findOne({ businessId, userId: technicianId, status: 'ACTIVE' });
+  if (member) {
+    return { id: new Types.ObjectId(String(member.userId)), source: 'BUSINESS_MEMBER' };
+  }
+
+  throw new AppError('Technician not found in this business', 404, 'TECHNICIAN_NOT_FOUND');
+}
 
 async function getNextVisitNumber(businessId: any): Promise<string> {
   let visitNumber = '';
@@ -82,7 +171,6 @@ export async function listVisits(req: Request, res: Response, next: NextFunction
 
     const visits = await AmcServiceVisit.find(query)
       .populate('acEquipmentId', 'brand tonnage modelNumber serialNumber installationLocation')
-      .populate('technicianId', 'name email phone')
       .populate({
         path: 'contractId',
         select: 'contractNumber contractType customerId',
@@ -91,9 +179,11 @@ export async function listVisits(req: Request, res: Response, next: NextFunction
       .populate('sparesUsed.productId', 'name uom defaultPriceMinor')
       .sort({ scheduledDate: 1 });
 
+    const hydratedVisits = await hydrateVisitTechnicians(businessId, visits);
+
     res.status(200).json({
       success: true,
-      data: visits,
+      data: hydratedVisits,
     });
   } catch (error) {
     next(error);
@@ -107,7 +197,6 @@ export async function getVisit(req: Request, res: Response, next: NextFunction):
 
     const visit = await AmcServiceVisit.findOne({ _id: id, businessId, active: true })
       .populate('acEquipmentId')
-      .populate('technicianId', 'name email phone')
       .populate({
         path: 'contractId',
         populate: { path: 'customerId', select: 'name companyName phone contact' },
@@ -119,9 +208,11 @@ export async function getVisit(req: Request, res: Response, next: NextFunction):
       return next(new AppError('Service visit ticket not found', 404, 'VISIT_NOT_FOUND'));
     }
 
+    const hydratedVisit = await hydrateVisitTechnicians(businessId, visit);
+
     res.status(200).json({
       success: true,
-      data: visit,
+      data: hydratedVisit,
     });
   } catch (error) {
     next(error);
@@ -281,15 +372,13 @@ export async function createServiceVisit(req: Request, res: Response, next: Next
       return next(new AppError('Please select a covered AC unit for this visit', 400, 'EQUIPMENT_REQUIRED'));
     }
 
-    // Validate technician if provided
-    let techObjectId = null;
+    // Validate technician belongs to active business
+    let techObjectId: Types.ObjectId | null = null;
     let initialStatus: 'ASSIGNED' | 'SCHEDULED' = 'SCHEDULED';
     if (technicianId) {
-      const techUser = await User.findById(technicianId);
-      if (techUser) {
-        techObjectId = techUser._id;
-        initialStatus = 'ASSIGNED';
-      }
+      const resolvedTech = await resolveBusinessTechnician(businessId, String(technicianId));
+      techObjectId = resolvedTech.id;
+      initialStatus = 'ASSIGNED';
     }
 
     // Check breakdown entitlement quota if this is a breakdown visit
@@ -333,12 +422,13 @@ export async function createServiceVisit(req: Request, res: Response, next: Next
         select: 'contractNumber contractType startDate endDate customerId',
         populate: { path: 'customerId', select: 'name contact address' },
       })
-      .populate('acEquipmentId', 'brand tonnage modelNumber serialNumber installationLocation')
-      .populate('technicianId', 'name email phone');
+      .populate('acEquipmentId', 'brand tonnage modelNumber serialNumber installationLocation');
+
+    const hydratedVisit = await hydrateVisitTechnicians(businessId, populatedVisit);
 
     res.status(201).json({
       success: true,
-      data: populatedVisit,
+      data: hydratedVisit,
       message: `Service visit #${visitNumber} created successfully`,
     });
   } catch (error) {
@@ -379,16 +469,17 @@ export async function updateVisitStatus(req: Request, res: Response, next: NextF
 
     const populated = await AmcServiceVisit.findById(visit._id)
       .populate('acEquipmentId', 'brand tonnage modelNumber serialNumber installationLocation')
-      .populate('technicianId', 'name email phone')
       .populate({
         path: 'contractId',
         select: 'contractNumber contractType customerId',
         populate: { path: 'customerId', select: 'name companyName phone contact' },
       });
 
+    const hydratedVisit = await hydrateVisitTechnicians(businessId, populated || visit);
+
     res.status(200).json({
       success: true,
-      data: populated || visit,
+      data: hydratedVisit,
       message: `Visit #${visit.visitNumber} status updated to ${visit.status}`,
     });
   } catch (error) {
@@ -408,11 +499,8 @@ export async function assignTechnician(req: Request, res: Response, next: NextFu
     }
 
     if (technicianId) {
-      const techUser = await User.findById(technicianId);
-      if (!techUser) {
-        return next(new AppError('Technician user account not found', 404, 'TECHNICIAN_NOT_FOUND'));
-      }
-      visit.technicianId = techUser._id;
+      const resolvedTech = await resolveBusinessTechnician(businessId, String(technicianId));
+      visit.technicianId = resolvedTech.id;
       visit.status = 'ASSIGNED';
     }
 
@@ -423,12 +511,13 @@ export async function assignTechnician(req: Request, res: Response, next: NextFu
     await visit.save();
 
     const populated = await AmcServiceVisit.findById(visit._id)
-      .populate('technicianId', 'name email phone')
       .populate('acEquipmentId');
+
+    const hydratedVisit = await hydrateVisitTechnicians(businessId, populated);
 
     res.status(200).json({
       success: true,
-      data: populated,
+      data: hydratedVisit,
       message: 'Technician assigned successfully',
     });
   } catch (error) {
@@ -451,7 +540,7 @@ export async function completeVisitJobCard(req: Request, res: Response, next: Ne
       return next(new AppError('Service visit ticket not found', 404, 'VISIT_NOT_FOUND'));
     }
 
-    const contract = await AmcContract.findById(visit.contractId);
+    const contract = await AmcContract.findOne({ _id: visit.contractId, businessId });
     if (!contract) {
       return next(new AppError('Associated AMC contract not found', 404, 'CONTRACT_NOT_FOUND'));
     }
@@ -579,12 +668,13 @@ export async function completeVisitJobCard(req: Request, res: Response, next: Ne
 
     const populated = await AmcServiceVisit.findById(visit._id)
       .populate('acEquipmentId')
-      .populate('technicianId', 'name email phone')
       .populate('sparesUsed.productId', 'name uom');
+
+    const hydratedVisit = await hydrateVisitTechnicians(businessId, populated);
 
     res.status(200).json({
       success: true,
-      data: populated,
+      data: hydratedVisit,
       message: 'Job-card completed and stock usage recorded successfully',
     });
   } catch (error) {
@@ -737,16 +827,53 @@ export async function getVisitEntitlementSummary(req: Request, res: Response, ne
 export async function listTechnicians(req: Request, res: Response, next: NextFunction) {
   try {
     const businessId = (req as any).businessId;
-    const members = await BusinessMember.find({ businessId, status: 'ACTIVE' }).populate('userId', 'name email phone');
-    const technicians: any[] = members
-      .map((m: any) => ({
-        _id: m.userId?._id,
-        name: m.userId?.name,
-        email: m.userId?.email,
-        phone: m.userId?.phone,
+    const [profiles, members] = await Promise.all([
+      AmcTechnician.find({ businessId }).sort({ name: 1 }).lean(),
+      BusinessMember.find({ businessId })
+        .populate('userId', 'name email phone')
+        .lean(),
+    ]);
+
+    const linkedUserIds = new Set(
+      (profiles as any[])
+        .map((p) => (p.userId ? String(p.userId) : null))
+        .filter((id): id is string => Boolean(id))
+    );
+
+    const technicians: any[] = [];
+
+    for (const p of profiles as any[]) {
+      technicians.push({
+        _id: p._id,
+        name: p.name,
+        email: p.email,
+        phone: p.phone,
+        specialization: p.specialization || null,
+        active: p.active !== false,
+        role: 'STAFF',
+        hasLoginAccess: Boolean(p.userId),
+        inviteStatus: p.inviteStatus || 'NONE',
+        source: 'TECHNICIAN_PROFILE',
+      });
+    }
+
+    for (const m of members as any[]) {
+      if (!m.userId?._id) continue;
+      if (linkedUserIds.has(String(m.userId._id))) continue;
+      const meta = m.technicianProfile || {};
+      technicians.push({
+        _id: m.userId._id,
+        name: meta.displayName || m.userId.name,
+        email: meta.email !== undefined && meta.email !== null ? meta.email : m.userId.email,
+        phone: meta.phone !== undefined && meta.phone !== null ? meta.phone : m.userId.phone,
+        specialization: meta.specialization || null,
+        active: m.status === 'ACTIVE',
         role: m.role,
-      }))
-      .filter((t: any) => t._id);
+        hasLoginAccess: true,
+        inviteStatus: 'ACCEPTED',
+        source: 'BUSINESS_MEMBER',
+      });
+    }
 
     if (technicians.length === 0 && (req as any).user) {
       technicians.push({
@@ -754,7 +881,12 @@ export async function listTechnicians(req: Request, res: Response, next: NextFun
         name: (req as any).user.name,
         email: (req as any).user.email,
         phone: (req as any).user.phone,
+        specialization: null,
+        active: true,
         role: 'OWNER',
+        hasLoginAccess: true,
+        inviteStatus: 'ACCEPTED',
+        source: 'BUSINESS_MEMBER',
       });
     }
 
@@ -770,47 +902,57 @@ export async function listTechnicians(req: Request, res: Response, next: NextFun
 export async function createTechnician(req: Request, res: Response, next: NextFunction) {
   try {
     const businessId = (req as any).businessId;
-    const { name, email, phone } = req.body;
+    const { name, email, phone, specialization, role } = req.body;
 
-    if (!name || !name.trim()) {
+    if (role !== undefined && String(role).toUpperCase() !== 'STAFF') {
+      return next(
+        new AppError(
+          'Privileged role assignment via technician endpoints is forbidden.',
+          403,
+          'ROLE_ESCALATION_FORBIDDEN'
+        )
+      );
+    }
+
+    if (!name || typeof name !== 'string' || !name.trim()) {
       return next(new AppError('Technician name is required', 400, 'INVALID_NAME'));
     }
 
-    const techEmail = email && email.trim() ? email.trim().toLowerCase() : `tech.${Date.now()}@jayramji.local`;
+    // Store strictly as a business-owned operational technician profile.
+    // Never create global User credentials, never assign default passwords, and never auto-grant BusinessMember access.
+    const cleanEmail =
+      typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : null;
+    const cleanPhone =
+      typeof phone === 'string' && phone.trim() ? phone.trim() : null;
+    const cleanSpec =
+      typeof specialization === 'string' && specialization.trim() ? specialization.trim() : null;
 
-    let user = await User.findOne({ email: techEmail });
-    if (!user) {
-      const passwordHash = await bcrypt.hash('Tech@123', 10);
-      user = await User.create({
-        name: name.trim(),
-        email: techEmail,
-        phone: phone?.trim() || null,
-        passwordHash,
-        status: 'ACTIVE',
-      });
-    } else {
-      if (phone && phone.trim()) {
-        user.phone = phone.trim();
-        await user.save();
-      }
-    }
-
-    await BusinessMember.findOneAndUpdate(
-      { businessId, userId: user._id },
-      { businessId, userId: user._id, role: 'STAFF', active: true },
-      { upsert: true, new: true }
-    );
+    const technician = await AmcTechnician.create({
+      businessId,
+      name: name.trim(),
+      email: cleanEmail,
+      phone: cleanPhone,
+      specialization: cleanSpec,
+      active: true,
+      userId: null,
+      inviteStatus: 'NONE',
+    });
 
     res.status(201).json({
       success: true,
       data: {
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
+        _id: technician._id,
+        name: technician.name,
+        email: technician.email,
+        phone: technician.phone,
+        specialization: technician.specialization,
+        active: technician.active,
         role: 'STAFF',
+        hasLoginAccess: false,
+        inviteStatus: technician.inviteStatus,
+        source: 'TECHNICIAN_PROFILE',
       },
-      message: 'Technician added successfully',
+      message: 'Technician added to business directory successfully',
     });
   } catch (error) {
     next(error);
@@ -821,39 +963,99 @@ export async function updateTechnician(req: Request, res: Response, next: NextFu
   try {
     const businessId = (req as any).businessId;
     const { id } = req.params;
-    const { name, email, phone, active } = req.body;
+    const { name, email, phone, specialization, active, role } = req.body;
 
-    const member = await BusinessMember.findOne({ businessId, userId: id });
-    if (!member) {
-      return next(new AppError('Technician membership not found', 404, 'MEMBER_NOT_FOUND'));
+    if (role !== undefined) {
+      return next(
+        new AppError(
+          'Role changes are forbidden on technician endpoints.',
+          403,
+          'ROLE_ESCALATION_FORBIDDEN'
+        )
+      );
     }
 
-    const user = await User.findById(id);
-    if (!user) {
-      return next(new AppError('User account not found', 404, 'USER_NOT_FOUND'));
+    if (!Types.ObjectId.isValid(id)) {
+      return next(new AppError('Invalid technician identifier', 400, 'INVALID_TECHNICIAN_ID'));
     }
 
-    if (name && name.trim()) user.name = name.trim();
-    if (phone !== undefined) user.phone = phone ? phone.trim() : null;
-    if (email && email.trim()) user.email = email.trim().toLowerCase();
-    await user.save();
+    const techProfile = await AmcTechnician.findOne({ _id: id, businessId });
+    if (techProfile) {
+      if (typeof name === 'string' && name.trim()) techProfile.name = name.trim();
+      if (phone !== undefined) techProfile.phone = phone && String(phone).trim() ? String(phone).trim() : null;
+      if (email !== undefined) techProfile.email = email && String(email).trim() ? String(email).trim().toLowerCase() : null;
+      if (specialization !== undefined) {
+        techProfile.specialization = specialization && String(specialization).trim() ? String(specialization).trim() : null;
+      }
+      if (active !== undefined) techProfile.active = Boolean(active);
+      await techProfile.save();
+
+      res.status(200).json({
+        success: true,
+        data: {
+          _id: techProfile._id,
+          name: techProfile.name,
+          email: techProfile.email,
+          phone: techProfile.phone,
+          specialization: techProfile.specialization,
+          role: 'STAFF',
+          active: techProfile.active,
+          hasLoginAccess: Boolean(techProfile.userId),
+          inviteStatus: techProfile.inviteStatus,
+          source: 'TECHNICIAN_PROFILE',
+        },
+        message: 'Technician details updated successfully',
+      });
+      return;
+    }
+
+    // Legacy BusinessMember technician: update ONLY business-scoped metadata on BusinessMember.
+    // Never mutate global User name, email, or phone records.
+    const member = await BusinessMember.findOne({ businessId, userId: id }).populate(
+      'userId',
+      'name email phone'
+    );
+    if (!member || !member.userId) {
+      return next(new AppError('Technician not found in this business', 404, 'MEMBER_NOT_FOUND'));
+    }
+
+    const existingMeta = (member as any).technicianProfile || {};
+    (member as any).technicianProfile = {
+      displayName: typeof name === 'string' && name.trim() ? name.trim() : existingMeta.displayName ?? null,
+      phone: phone !== undefined ? (phone && String(phone).trim() ? String(phone).trim() : null) : existingMeta.phone ?? null,
+      email: email !== undefined ? (email && String(email).trim() ? String(email).trim().toLowerCase() : null) : existingMeta.email ?? null,
+      specialization:
+        specialization !== undefined
+          ? (specialization && String(specialization).trim() ? String(specialization).trim() : null)
+          : existingMeta.specialization ?? null,
+    };
 
     if (active !== undefined) {
+      if (member.role === 'OWNER' && !active) {
+        return next(new AppError('Cannot deactivate the business owner profile.', 400, 'CANNOT_DEACTIVATE_OWNER'));
+      }
       member.status = active ? 'ACTIVE' : 'SUSPENDED';
-      await member.save();
     }
+    await member.save();
+
+    const userObj: any = member.userId;
+    const meta = (member as any).technicianProfile || {};
 
     res.status(200).json({
       success: true,
       data: {
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
+        _id: userObj._id,
+        name: meta.displayName || userObj.name,
+        email: meta.email !== undefined && meta.email !== null ? meta.email : userObj.email,
+        phone: meta.phone !== undefined && meta.phone !== null ? meta.phone : userObj.phone,
+        specialization: meta.specialization || null,
         role: member.role,
         active: member.status === 'ACTIVE',
+        hasLoginAccess: true,
+        inviteStatus: 'ACCEPTED',
+        source: 'BUSINESS_MEMBER',
       },
-      message: 'Technician details updated successfully',
+      message: 'Technician business profile updated successfully',
     });
   } catch (error) {
     next(error);
@@ -865,9 +1067,19 @@ export async function deleteTechnician(req: Request, res: Response, next: NextFu
     const businessId = (req as any).businessId;
     const { id } = req.params;
 
-    const member = await BusinessMember.findOne({ businessId, userId: id });
-    if (!member) {
+    if (!Types.ObjectId.isValid(id)) {
+      return next(new AppError('Invalid technician identifier', 400, 'INVALID_TECHNICIAN_ID'));
+    }
+
+    const techProfile = await AmcTechnician.findOne({ _id: id, businessId });
+    const member = techProfile ? null : await BusinessMember.findOne({ businessId, userId: id });
+
+    if (!techProfile && !member) {
       return next(new AppError('Technician not found in this business', 404, 'MEMBER_NOT_FOUND'));
+    }
+
+    if (member && member.role === 'OWNER') {
+      return next(new AppError('Cannot remove the business owner profile.', 400, 'CANNOT_REMOVE_OWNER'));
     }
 
     // Check if technician has active visits
@@ -888,12 +1100,86 @@ export async function deleteTechnician(req: Request, res: Response, next: NextFu
       );
     }
 
-    member.status = 'SUSPENDED';
-    await member.save();
+    if (techProfile) {
+      techProfile.active = false;
+      techProfile.inviteTokenHash = null;
+      techProfile.inviteExpiresAt = null;
+      await techProfile.save();
+    } else if (member) {
+      member.status = 'SUSPENDED';
+      await member.save();
+    }
 
     res.status(200).json({
       success: true,
       message: 'Technician removed from business staff',
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Explicitly invites an operational technician to create or link their own login account (OWNER/ADMIN only).
+ */
+export async function inviteTechnicianAccess(req: Request, res: Response, next: NextFunction) {
+  try {
+    const businessId = (req as any).businessId;
+    const { id } = req.params;
+    const { email } = req.body || {};
+
+    if (!Types.ObjectId.isValid(id)) {
+      return next(new AppError('Invalid technician identifier', 400, 'INVALID_TECHNICIAN_ID'));
+    }
+
+    const technician = await AmcTechnician.findOne({ _id: id, businessId, active: true });
+    if (!technician) {
+      return next(new AppError('Technician profile not found in this business', 404, 'TECHNICIAN_NOT_FOUND'));
+    }
+
+    if (technician.userId) {
+      return next(new AppError('This technician already has linked login access', 409, 'ALREADY_HAS_LOGIN_ACCESS'));
+    }
+
+    const inviteEmail =
+      typeof email === 'string' && email.trim()
+        ? email.trim().toLowerCase()
+        : technician.email;
+
+    if (!inviteEmail || !z.string().email().safeParse(inviteEmail).success) {
+      return next(new AppError('A valid email address is required to send an invitation', 400, 'VALID_EMAIL_REQUIRED'));
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000); // 48 hours
+
+    technician.email = inviteEmail;
+    technician.inviteStatus = 'INVITED';
+    technician.inviteTokenHash = tokenHash;
+    technician.inviteExpiresAt = expiresAt;
+    technician.invitedBy = (req as any).user?._id || null;
+    await technician.save();
+
+    const business = await Business.findById(businessId).select('displayName name').lean();
+    const businessName = (business as any)?.displayName || (business as any)?.name || 'Jay Ramji Enterprise';
+    const inviteUrl = `${env.FRONTEND_URL.replace(/\/$/, '')}/accept-invitation?token=${rawToken}`;
+
+    emailService
+      .sendTechnicianInviteEmail(inviteEmail, inviteUrl, technician.name, businessName)
+      .catch((err) => {
+        console.warn('⚠️ [AMC] Background technician invitation email failed:', err?.message);
+      });
+
+    res.status(200).json({
+      success: true,
+      data: {
+        technicianId: technician._id,
+        email: inviteEmail,
+        inviteStatus: technician.inviteStatus,
+        expiresAt,
+      },
+      message: 'Secure login invitation sent to technician email',
     });
   } catch (error) {
     next(error);

@@ -240,8 +240,20 @@ export interface GstPagination {
   totalPages: number;
 }
 
+export interface GstInvoiceListSummary {
+  totalInvoices: number;
+  eligibleFinalizedCount: number;
+  draftCount: number;
+  cancelledCount: number;
+  totalInvoiceValueMinor: number;
+  totalGstChargedMinor: number;
+  outstandingAmountMinor: number;
+  excessPaidMinor: number;
+}
+
 export interface GstInvoiceListResponse {
   invoices: GstInvoice[];
+  summary?: GstInvoiceListSummary;
   pagination: GstPagination;
 }
 
@@ -480,6 +492,511 @@ export interface GstRetryPdfResponse {
   snapshot: GstDocumentStatus['snapshot'];
   revisionNumber: number;
   checksum: string;
+}
+
+export type GstAnalyticsScope = 'GST' | 'NORMAL' | 'ALL';
+
+export interface GstAnalyticsQueryParams {
+  preset?: string;
+  from?: string;
+  to?: string;
+  groupBy?: string;
+  financialYear?: string;
+  supplyType?: GstSupplyType;
+  paymentStatus?: GstPaymentStatus;
+  paymentMode?: PaymentMethod;
+  accountId?: string;
+  customerId?: string;
+  status?: GstInvoiceStatus | 'ALL';
+  search?: string;
+  sortBy?: string;
+  sortOrder?: 'asc' | 'desc';
+  page?: number;
+  limit?: number;
+  basis?: 'ALL_TIME' | 'PERIOD';
+  dueStatus?: 'ALL_DUE' | 'UNPAID' | 'PARTIALLY_PAID' | 'EXCESS_PAID';
+  agingAsOf?: string;
+  gstRateBps?: number;
+  itemType?: 'PRODUCT' | 'SERVICE';
+}
+
+export type GstExportReportType =
+  | 'overview'
+  | 'sales-trend'
+  | 'tax-breakdown'
+  | 'gst-rates'
+  | 'hsn-sac'
+  | 'payment-modes'
+  | 'payment-accounts'
+  | 'customers'
+  | 'products'
+  | 'outstanding'
+  | 'invoice-register';
+
+export interface GstAnalyticsOverviewResponse {
+  currency: 'INR';
+  timezone: 'Asia/Kolkata';
+  dateRange: {
+    from: string;
+    to: string;
+    preset: string;
+    groupBy: string;
+    isAllTime: boolean;
+  };
+  kpis: {
+    taxableValueMinor: number;
+    totalGstChargedMinor: number;
+    cgstMinor: number;
+    sgstMinor: number;
+    igstMinor: number;
+    cessMinor: number;
+    roundingMinor: number;
+    invoiceValueMinor: number;
+    invoiceCount: number;
+    uniqueCustomerCount: number;
+    averageInvoiceValueMinor: number;
+    collectionsInPeriodMinor: number;
+    paymentTransactionCount: number;
+    cashflowToSalesRatioPercent: number | null;
+    linkedPaidOnPeriodInvoicesMinor: number;
+    dueOnPeriodInvoicesMinor: number;
+    excessPaidOnPeriodInvoicesMinor: number;
+    periodSettledRatePercent: number;
+    allTimeOutstandingMinor: number;
+    allTimeExcessPaidMinor: number;
+    allTimeOutstandingInvoiceCount: number;
+    allTimeExcessPaidInvoiceCount: number;
+    allTimeTotalFinalizedCount: number;
+    periodPaymentStatusCounts: {
+      paid: number;
+      partiallyPaid: number;
+      unpaid: number;
+    };
+    allTimePaymentStatusBreakdown: {
+      paidCount: number;
+      partialCount: number;
+      partialDueMinor: number;
+      unpaidCount: number;
+      unpaidDueMinor: number;
+    };
+    supplySplit: {
+      intraStateCount: number;
+      intraStateValueMinor: number;
+      intraStateTaxMinor: number;
+      interStateCount: number;
+      interStateValueMinor: number;
+      interStateTaxMinor: number;
+    };
+  };
+  excludedRecords: {
+    excludedDraftCount: number;
+    excludedDraftValueMinor: number;
+    excludedCancelledCount: number;
+    excludedCancelledValueMinor: number;
+  };
+  exceptions: {
+    reversedPaymentsSummary: {
+      count: number;
+      amountMinor: number;
+    };
+    cancelledWithPaymentsException: {
+      count: number;
+      invoices: Array<{
+        invoiceId: string;
+        invoiceNumber: string | null;
+        paidAmountMinor: number;
+      }>;
+    };
+  };
+  comparison: {
+    hasPreviousRange: boolean;
+    hasPreviousData: boolean;
+    prevInvoiceCount: number;
+    prevTaxableValueMinor: number;
+    prevTotalGstChargedMinor: number;
+    prevInvoiceValueMinor: number;
+    prevCollectionsMinor: number;
+    invoiceValueGrowthPercent: number | null;
+    taxableGrowthPercent: number | null;
+    gstGrowthPercent: number | null;
+    collectionsGrowthPercent: number | null;
+    invoiceCountGrowthPercent: number | null;
+  };
+}
+
+export interface GstSalesTrendPoint {
+  period: string;
+  dateLabel: string;
+  invoiceCount: number;
+  taxableValueMinor: number;
+  gstChargedMinor: number;
+  cgstMinor: number;
+  sgstMinor: number;
+  igstMinor: number;
+  roundingMinor: number;
+  invoiceValueMinor: number;
+  collectionsMinor: number;
+  paymentCount: number;
+}
+
+export interface GstSalesTrendResponse {
+  currency: 'INR';
+  timezone: 'Asia/Kolkata';
+  dateRange: { from: string; to: string; preset: string; groupBy: string };
+  series: GstSalesTrendPoint[];
+}
+
+export interface GstTaxBreakdownResponse {
+  currency: 'INR';
+  dateRange: { from: string; to: string; preset: string };
+  summary: {
+    invoiceCount: number;
+    taxableValueMinor: number;
+    cgstMinor: number;
+    sgstMinor: number;
+    igstMinor: number;
+    cessMinor: number;
+    totalGstChargedMinor: number;
+    roundingMinor: number;
+    invoiceValueMinor: number;
+  };
+  componentShares: Array<{ component: string; amountMinor: number; sharePercent: number }>;
+  bySupplyType: {
+    INTRA_STATE: {
+      invoiceCount: number;
+      taxableValueMinor: number;
+      cgstMinor: number;
+      sgstMinor: number;
+      igstMinor: number;
+      totalTaxMinor: number;
+      invoiceValueMinor: number;
+    };
+    INTER_STATE: {
+      invoiceCount: number;
+      taxableValueMinor: number;
+      cgstMinor: number;
+      sgstMinor: number;
+      igstMinor: number;
+      totalTaxMinor: number;
+      invoiceValueMinor: number;
+    };
+  };
+  byPlaceOfSupply: Array<{
+    state: string;
+    stateCode: string | null;
+    supplyType: GstSupplyType;
+    invoiceCount: number;
+    taxableValueMinor: number;
+    cgstMinor: number;
+    sgstMinor: number;
+    igstMinor: number;
+    totalTaxMinor: number;
+    invoiceValueMinor: number;
+  }>;
+}
+
+export interface GstRateBreakdownResponse {
+  currency: 'INR';
+  dateRange: { from: string; to: string; preset: string };
+  totals: {
+    taxableValueMinor: number;
+    totalTaxMinor: number;
+    roundingMinor: number;
+    grandTotalMinor: number;
+    note: string;
+  };
+  rates: Array<{
+    gstRateBps: number;
+    gstRatePercent: number;
+    rateLabel: string;
+    invoiceCount: number;
+    lineItemCount: number;
+    totalQuantity: number;
+    taxableValueMinor: number;
+    cgstMinor: number;
+    sgstMinor: number;
+    igstMinor: number;
+    totalTaxMinor: number;
+    grossAmountMinor: number;
+    taxableSharePercent: number;
+  }>;
+}
+
+export interface GstHsnSacReportResponse {
+  currency: 'INR';
+  dateRange: { from: string; to: string; preset: string };
+  summary: {
+    distinctGroupCount: number;
+    totalTaxableValueMinor: number;
+    totalTaxMinor: number;
+    missingHsnLineCount: number;
+    missingHsnTaxableMinor: number;
+  };
+  entries: Array<{
+    hsnSac: string | null;
+    hsnSacDisplay: string;
+    isMissingHsnSac: boolean;
+    uom: string;
+    gstRateBps: number;
+    gstRatePercent: number;
+    itemTypes: string[];
+    sampleDescriptions: string[];
+    invoiceCount: number;
+    lineItemCount: number;
+    totalQuantity: number;
+    taxableValueMinor: number;
+    cgstMinor: number;
+    sgstMinor: number;
+    igstMinor: number;
+    totalTaxMinor: number;
+    grossAmountMinor: number;
+  }>;
+  pagination: GstPagination;
+}
+
+export interface GstPaymentTrendResponse {
+  currency: 'INR';
+  timezone: 'Asia/Kolkata';
+  dateRange: { from: string; to: string; preset: string; groupBy: string };
+  series: Array<{
+    period: string;
+    dateLabel: string;
+    totalReceivedMinor: number;
+    paymentCount: number;
+    cashMinor: number;
+    upiMinor: number;
+    qrCodeMinor: number;
+    bankTransferMinor: number;
+    chequeMinor: number;
+  }>;
+}
+
+export interface GstPaymentModesResponse {
+  currency: 'INR';
+  dateRange: { from: string; to: string; preset: string };
+  totalReceivedMinor: number;
+  totalTransactions: number;
+  highestValueMode: {
+    method: PaymentMethod;
+    label: string;
+    transactionCount: number;
+    amountMinor: number;
+    sharePercent: number;
+    transactionSharePercent: number;
+  } | null;
+  mostFrequentMode: {
+    method: PaymentMethod;
+    label: string;
+    transactionCount: number;
+    amountMinor: number;
+    sharePercent: number;
+    transactionSharePercent: number;
+  } | null;
+  modes: Array<{
+    method: PaymentMethod;
+    label: string;
+    transactionCount: number;
+    amountMinor: number;
+    sharePercent: number;
+    transactionSharePercent: number;
+  }>;
+}
+
+export interface GstPaymentAccountsResponse {
+  currency: 'INR';
+  dateRange: { from: string; to: string; preset: string };
+  totalReceivedMinor: number;
+  accounts: Array<{
+    accountId: string | null;
+    isCashCounter: boolean;
+    accountName: string;
+    type: string;
+    maskedIdentifier: string | null;
+    isActive: boolean;
+    isArchived: boolean;
+    paymentCount: number;
+    amountReceivedMinor: number;
+    methodsUsed: PaymentMethod[];
+    sharePercent: number;
+  }>;
+}
+
+export interface GstCustomerReportResponse {
+  currency: 'INR';
+  dateRange: { from: string; to: string; preset: string };
+  customers: Array<{
+    customerKey: string;
+    customerId: string | null;
+    customerName: string;
+    phone: string | null;
+    gstin: string | null;
+    invoiceCount: number;
+    taxableValueMinor: number;
+    totalGstMinor: number;
+    invoiceValueMinor: number;
+    invoiceLinkedPaidMinor: number;
+    periodDueMinor: number;
+    collectionsInPeriodMinor: number;
+    paymentCountInPeriod: number;
+    allTimeOutstandingMinor: number;
+    allTimeExcessPaidMinor: number;
+    averageInvoiceValueMinor: number;
+  }>;
+  pagination: GstPagination;
+}
+
+export interface GstProductReportResponse {
+  currency: 'INR';
+  dateRange: { from: string; to: string; preset: string };
+  products: Array<{
+    productId: string | null;
+    description: string;
+    type: 'PRODUCT' | 'SERVICE';
+    uom: string;
+    hsnSac: string | null;
+    gstRateBps: number;
+    gstRatePercent: number;
+    invoiceCount: number;
+    lineItemCount: number;
+    quantitySold: number;
+    taxableValueMinor: number;
+    totalTaxMinor: number;
+    grossAmountMinor: number;
+    averageTaxableRateMinor: number;
+  }>;
+  pagination: GstPagination;
+}
+
+export type GstAgingBucketKey =
+  | 'CURRENT_NOT_DUE'
+  | 'OVERDUE_1_15'
+  | 'OVERDUE_16_30'
+  | 'OVERDUE_31_60'
+  | 'OVERDUE_61_90'
+  | 'OVERDUE_90_PLUS'
+  | 'DUE_DATE_NOT_AVAILABLE';
+
+export interface GstOutstandingReportResponse {
+  currency: 'INR';
+  basis: 'ALL_TIME' | 'PERIOD';
+  agingAsOf: string;
+  dateRange: { from: string; to: string; preset: string };
+  summary: {
+    totalOutstandingMinor: number;
+    outstandingInvoiceCount: number;
+    totalExcessPaidMinor: number;
+    excessPaidInvoiceCount: number;
+  };
+  agingBuckets: Array<{
+    bucket: GstAgingBucketKey;
+    label: string;
+    invoiceCount: number;
+    dueAmountMinor: number;
+  }>;
+  items: Array<{
+    invoiceId: string;
+    invoiceNumber: string | null;
+    invoiceDate: string;
+    invoiceDateIst: string;
+    dueDate: string | null;
+    dueDateIst: string | null;
+    dueDateSource: 'DUE_DATE' | 'PAYMENT_TERMS' | 'NOT_AVAILABLE';
+    daysOverdue: number | null;
+    agingBucket: GstAgingBucketKey;
+    financialYear: string | null;
+    supplyType: GstSupplyType;
+    customerId: string | null;
+    customerName: string;
+    customerPhone: string | null;
+    customerGstin: string | null;
+    paymentTerms: string | null;
+    taxableValueMinor: number;
+    totalTaxMinor: number;
+    grandTotalMinor: number;
+    paidAmountMinor: number;
+    dueAmountMinor: number;
+    excessPaidMinor: number;
+    paymentStatus: GstPaymentStatus;
+  }>;
+  pagination: GstPagination;
+}
+
+export interface GstInvoiceRegisterResponse {
+  currency: 'INR';
+  dateRange: { from: string; to: string; preset: string };
+  totalsSummary: {
+    finalizedCount: number;
+    draftCount: number;
+    cancelledCount: number;
+    taxableValueMinor: number;
+    cgstMinor: number;
+    sgstMinor: number;
+    igstMinor: number;
+    totalTaxMinor: number;
+    roundingMinor: number;
+    grandTotalMinor: number;
+    paidAmountMinor: number;
+    dueAmountMinor: number;
+    excessPaidMinor: number;
+  };
+  rows: Array<{
+    invoiceId: string;
+    invoiceNumber: string | null;
+    invoiceDate: string;
+    invoiceDateIst: string;
+    dueDate: string | null;
+    dueDateIst: string | null;
+    status: GstInvoiceStatus;
+    financialYear: string | null;
+    customerId: string | null;
+    customerName: string;
+    customerGstin: string | null;
+    placeOfSupplyState: string | null;
+    placeOfSupplyStateCode: string | null;
+    supplyType: GstSupplyType;
+    taxableValueMinor: number;
+    cgstMinor: number;
+    sgstMinor: number;
+    igstMinor: number;
+    totalTaxMinor: number;
+    roundingMinor: number;
+    grandTotalMinor: number;
+    paidAmountMinor: number;
+    dueAmountMinor: number;
+    excessPaidMinor: number;
+    paymentStatus: GstPaymentStatus;
+    paymentModesUsed: string[];
+  }>;
+  pagination: GstPagination;
+}
+
+export interface GstReconciliationSummaryResponse {
+  inspectedCount: number;
+  reconciledCount: number;
+  discrepancyCount: number;
+  discrepancies: Array<{
+    invoiceId: string;
+    invoiceNumber: string | null;
+    status: GstInvoiceStatus;
+    isReconciled: boolean;
+    discrepancies: Array<{
+      code: string;
+      field: string;
+      expected: number | string;
+      actual: number | string;
+      message: string;
+    }>;
+  }>;
+  cancelledWithPaymentsCount: number;
+  cancelledWithPayments: Array<{
+    invoiceId: string;
+    invoiceNumber: string | null;
+    paidAmountMinor: number;
+  }>;
+  reversedPaymentsSummary: {
+    count: number;
+    amountMinor: number;
+  };
 }
 
 export interface GstPublicInvoicePayload {

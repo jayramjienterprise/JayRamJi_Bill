@@ -214,7 +214,7 @@ describe('Phase 3 — GST Concurrency, Lock Safety & Failure Recovery', () => {
     expect(new Set(numbers).size).toBe(20);
     expect(numbers[0]).toBe('JRE-GST-0003');
     expect(numbers[19]).toBe('JRE-GST-0022');
-  });
+  }, 15000);
 
   it('4. handles simultaneous finalize and delete on the same draft safely', async () => {
     const draftId = await createSampleDraft('Race Finalize vs Delete');

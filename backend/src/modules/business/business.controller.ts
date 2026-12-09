@@ -308,6 +308,7 @@ export async function updateGstSeries(
       gstPrefix: validated.gstPrefix,
       nextNumber: validated.nextNumber,
       padLength: validated.padLength,
+      actorId: req.user?._id,
     });
 
     res.status(200).json({

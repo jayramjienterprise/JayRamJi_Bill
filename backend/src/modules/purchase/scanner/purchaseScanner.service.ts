@@ -336,8 +336,9 @@ export class PurchaseScannerService {
         { cachedProducts }
       );
 
-      // Phase 5.4: Strict Matching Tiers
-      // Deterministic matches (EXACT_SKU, EXACT_BARCODE, EXACT_NAME) are confirmed VERIFIED.
+      // Phase 5.4 + Matching Engine Contract:
+      // Exact identifier matches (EXACT_SKU, EXACT_BARCODE) are VERIFIED;
+      // EXACT_NAME preserves productMatcher's REVIEW_REQUIRED status so human review catches lookalike variants.
       // Fuzzy matches (FUZZY_DESCRIPTION, HSN_AND_DESCRIPTION) must NEVER auto-bind; they are strictly SUGGESTIONS.
       const isDeterministic =
         prodMatch.matchingMethod === 'EXACT_SKU' ||
@@ -369,7 +370,7 @@ export class PurchaseScannerService {
         confidence: prodMatch.confidence,
         isMatched: isDeterministic && prodMatch.isMatched,
         status: isDeterministic
-          ? 'VERIFIED'
+          ? prodMatch.status || 'VERIFIED'
           : safeAlternatives.length > 0
           ? 'REVIEW_REQUIRED'
           : 'MISSING',

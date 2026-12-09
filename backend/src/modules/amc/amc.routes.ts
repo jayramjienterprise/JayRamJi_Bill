@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { authenticate, requireBusiness } from '../../middleware/auth';
+import { authenticate, requireBusiness, requireRole } from '../../middleware/auth';
 import {
   listEquipment,
   getEquipment,
@@ -50,6 +50,7 @@ import {
   createTechnician,
   updateTechnician,
   deleteTechnician,
+  inviteTechnicianAccess,
 } from './visit.controller';
 
 const router = Router();
@@ -73,9 +74,9 @@ router.delete('/equipment/:id', deleteEquipment);
 // ----------------------------------------------------
 router.get('/plans', listPlans);
 router.get('/plans/:id', getPlan);
-router.post('/plans', createPlan);
-router.patch('/plans/:id', updatePlan);
-router.delete('/plans/:id', deletePlan);
+router.post('/plans', requireRole(['OWNER', 'ADMIN']), createPlan);
+router.patch('/plans/:id', requireRole(['OWNER', 'ADMIN']), updatePlan);
+router.delete('/plans/:id', requireRole(['OWNER', 'ADMIN']), deletePlan);
 
 // ----------------------------------------------------
 // 3. AMC Quotations Endpoints
@@ -88,7 +89,7 @@ router.patch('/quotations/:id', updateQuotation);
 router.patch('/quotations/:id/status', updateQuotationStatus);
 router.post('/quotations/:quotationId/convert', convertQuotationToContract);
 router.post('/quotations/:id/convert-to-invoice', convertQuotationToInvoice);
-router.delete('/quotations/:id', deleteQuotation);
+router.delete('/quotations/:id', requireRole(['OWNER', 'ADMIN']), deleteQuotation);
 
 // ----------------------------------------------------
 // 4. AMC Contracts Endpoints
@@ -97,9 +98,9 @@ router.get('/contracts', listContracts);
 router.get('/contracts/:id', getContract);
 router.get('/contracts/:id/pdf', generateContractPdf);
 router.post('/contracts', createContract);
-router.patch('/contracts/:id/status', updateContractStatus);
-router.patch('/contracts/:id/payment', updateContractPayment);
-router.delete('/contracts/:id', deleteContract);
+router.patch('/contracts/:id/status', requireRole(['OWNER', 'ADMIN']), updateContractStatus);
+router.patch('/contracts/:id/payment', requireRole(['OWNER', 'ADMIN']), updateContractPayment);
+router.delete('/contracts/:id', requireRole(['OWNER', 'ADMIN']), deleteContract);
 router.post('/contracts/:id/renew', renewContract);
 router.get('/contracts/:contractId/entitlements', getVisitEntitlementSummary);
 router.post('/contracts/:contractId/generate-visits', generateContractVisits);
@@ -110,9 +111,10 @@ router.post('/contracts/:contractId/generate-visits', generateContractVisits);
 router.get('/visits', listVisits);
 router.post('/visits', createServiceVisit);
 router.get('/technicians', listTechnicians);
-router.post('/technicians', createTechnician);
-router.patch('/technicians/:id', updateTechnician);
-router.delete('/technicians/:id', deleteTechnician);
+router.post('/technicians', requireRole(['OWNER', 'ADMIN']), createTechnician);
+router.patch('/technicians/:id', requireRole(['OWNER', 'ADMIN']), updateTechnician);
+router.delete('/technicians/:id', requireRole(['OWNER', 'ADMIN']), deleteTechnician);
+router.post('/technicians/:id/invite', requireRole(['OWNER', 'ADMIN']), inviteTechnicianAccess);
 router.get('/visits/:id', getVisit);
 router.patch('/visits/:id/status', updateVisitStatus);
 router.patch('/visits/:id/assign', assignTechnician);

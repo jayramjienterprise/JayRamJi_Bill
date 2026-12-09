@@ -5,6 +5,7 @@ import { Asset } from '../../database/models/Asset';
 import { AppError } from '../../middleware/errorHandler';
 import { DocumentGenerationService } from '../../services/DocumentGenerationService';
 import { GstInvoiceService } from '../gst-invoice/gst-invoice.service';
+import { fetchTrustedDocumentBuffer, sanitizeDownloadFilename } from '../../services/PdfSecurityHelper';
 
 async function resolveInvoiceAssets(invoice: any) {
   let assetData = invoice.assetSnapshot;
@@ -161,12 +162,27 @@ export async function downloadPublicInvoicePdf(req: Request, res: Response, next
       return;
     }
 
-    const assetData = await resolveInvoiceAssets(invoice);
-    const renderData = buildPublicRenderData(invoice, assetData);
-    const { pdfBuffer } = await DocumentGenerationService.generateBuffers(renderData as any);
+    const safeFilename = sanitizeDownloadFilename(
+      `Invoice-${invoice.invoiceNumber || 'bill'}.pdf`,
+      'Invoice-bill.pdf'
+    );
+
+    let pdfBuffer: Buffer | null = null;
+    if (invoice.pdf?.secureUrl) {
+      pdfBuffer = await fetchTrustedDocumentBuffer(invoice.pdf.secureUrl);
+    }
+
+    if (!pdfBuffer) {
+      const assetData = await resolveInvoiceAssets(invoice);
+      const renderData = buildPublicRenderData(invoice, assetData);
+      const generated = await DocumentGenerationService.generateBuffers(renderData as any);
+      pdfBuffer = generated.pdfBuffer;
+    }
 
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="Invoice-${invoice.invoiceNumber || 'bill'}.pdf"`);
+    res.setHeader('Content-Disposition', `inline; filename="${safeFilename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.send(pdfBuffer);
   } catch (err: any) {
     next(err);
@@ -205,12 +221,27 @@ export async function downloadPublicInvoicePng(req: Request, res: Response, next
       return;
     }
 
-    const assetData = await resolveInvoiceAssets(invoice);
-    const renderData = buildPublicRenderData(invoice, assetData);
-    const { pngBuffer } = await DocumentGenerationService.generateBuffers(renderData as any);
+    const safeFilename = sanitizeDownloadFilename(
+      `Invoice-${invoice.invoiceNumber || 'bill'}.png`,
+      'Invoice-bill.png'
+    );
+
+    let pngBuffer: Buffer | null = null;
+    if (invoice.snapshot?.secureUrl) {
+      pngBuffer = await fetchTrustedDocumentBuffer(invoice.snapshot.secureUrl);
+    }
+
+    if (!pngBuffer) {
+      const assetData = await resolveInvoiceAssets(invoice);
+      const renderData = buildPublicRenderData(invoice, assetData);
+      const generated = await DocumentGenerationService.generateBuffers(renderData as any);
+      pngBuffer = generated.pngBuffer;
+    }
 
     res.setHeader('Content-Type', 'image/png');
-    res.setHeader('Content-Disposition', `inline; filename="Invoice-${invoice.invoiceNumber || 'bill'}.png"`);
+    res.setHeader('Content-Disposition', `inline; filename="${safeFilename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.send(pngBuffer);
   } catch (err: any) {
     next(err);

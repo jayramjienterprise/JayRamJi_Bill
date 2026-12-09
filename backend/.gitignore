@@ -2,6 +2,7 @@ benchmark
 
 node_modules
 
+docs
 # Dependencies
 node_modules/
 /jspm_packages/

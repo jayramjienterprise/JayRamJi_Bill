@@ -1,9 +1,11 @@
 import { Router } from 'express';
 import multer from 'multer';
-import { authenticate, requireBusiness } from '../../middleware/auth';
+import { authenticate, requireBusiness, requireRole } from '../../middleware/auth';
 import { idempotency } from '../../middleware/idempotency';
 import { validateRequest } from '../../middleware/requestValidator';
 import {
+  attachGstPaymentProof,
+  auditGstReconciliation,
   calculateGstPreview,
   cancelGstInvoice,
   createGstInvoiceDraft,
@@ -14,6 +16,7 @@ import {
   finalizeGstInvoice,
   getGstInvoice,
   getGstInvoicePreview,
+  getGstInvoiceReconciliation,
   getGstInvoiceRevisions,
   getGstWorkspaceContext,
   getNextGstInvoiceNumber,
@@ -27,6 +30,8 @@ import {
   uploadGstPaymentProof,
 } from './gst-invoice.controller';
 import {
+  attachGstPaymentProofSchema,
+  auditGstReconciliationSchema,
   calculateGstPreviewSchema,
   cancelGstInvoiceSchema,
   createGstInvoiceSchema,
@@ -41,7 +46,10 @@ import {
 } from './gst-invoice.validation';
 
 const router = Router();
-const upload = multer({ storage: multer.memoryStorage() });
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+});
 
 router.use(authenticate);
 router.use(requireBusiness);
@@ -49,30 +57,44 @@ router.use(requireBusiness);
 router.get('/number/next', getNextGstInvoiceNumber);
 router.get('/number/check', checkGstInvoiceNumber);
 router.get('/workspace-context', getGstWorkspaceContext);
+router.get('/reconciliation', requireRole(['OWNER', 'ADMIN']), validateRequest(auditGstReconciliationSchema), auditGstReconciliation);
 router.post('/calculate', validateRequest(calculateGstPreviewSchema), calculateGstPreview);
 
 router.post('/', idempotency, validateRequest(createGstInvoiceSchema), createGstInvoiceDraft);
 router.get('/', validateRequest(listGstInvoicesSchema), listGstInvoices);
 router.get('/:id', validateRequest(idParamSchema), getGstInvoice);
 router.get('/:id/preview', validateRequest(idParamSchema), getGstInvoicePreview);
+router.get('/:id/reconciliation', validateRequest(idParamSchema), getGstInvoiceReconciliation);
 router.get('/:id/revisions', validateRequest(idParamSchema), getGstInvoiceRevisions);
 router.patch('/:id', idempotency, validateRequest(updateGstInvoiceSchema), updateGstInvoice);
 router.delete('/:id', validateRequest(idParamSchema), deleteGstInvoiceDraft);
 
 router.post('/:id/finalize', idempotency, validateRequest(finalizeGstInvoiceSchema), finalizeGstInvoice);
-router.post('/:id/cancel', validateRequest(cancelGstInvoiceSchema), cancelGstInvoice);
+router.post('/:id/cancel', requireRole(['OWNER', 'ADMIN']), validateRequest(cancelGstInvoiceSchema), cancelGstInvoice);
 
 // Phase 6: PDF download, retry, and public share management
 router.get('/:id/download', validateRequest(downloadGstInvoiceSchema), downloadGstInvoiceFile);
 router.post('/:id/documents/pdf/retry', validateRequest(idParamSchema), retryGstPdfGeneration);
 router.post('/:id/share', idempotency, validateRequest(shareGstInvoiceSchema), enableGstShareLink);
-router.post('/:id/share/disable', validateRequest(idParamSchema), disableGstShareLink);
-router.delete('/:id/share', validateRequest(idParamSchema), disableGstShareLink);
+router.post('/:id/share/disable', requireRole(['OWNER', 'ADMIN']), validateRequest(idParamSchema), disableGstShareLink);
+router.delete('/:id/share', requireRole(['OWNER', 'ADMIN']), validateRequest(idParamSchema), disableGstShareLink);
 
 // Payment routes
 router.get('/:id/payments', validateRequest(idParamSchema), listGstPayments);
 router.post('/:id/payments', idempotency, validateRequest(recordGstPaymentSchema), recordGstPayment);
 router.post('/:id/payments/proof', validateRequest(idParamSchema), upload.single('file'), uploadGstPaymentProof);
-router.post('/:id/payments/:paymentId/reverse', validateRequest(reverseGstPaymentSchema), reverseGstPayment);
+router.patch(
+  '/:id/payments/:paymentId/proof',
+  idempotency,
+  validateRequest(attachGstPaymentProofSchema),
+  attachGstPaymentProof
+);
+router.post(
+  '/:id/payments/:paymentId/reverse',
+  requireRole(['OWNER', 'ADMIN']),
+  idempotency,
+  validateRequest(reverseGstPaymentSchema),
+  reverseGstPayment
+);
 
 export default router;

@@ -4,8 +4,10 @@ import mongoose from 'mongoose';
 import cookieParser from 'cookie-parser';
 import morgan from 'morgan';
 import { env } from './config/env';
+import { isOriginAllowed } from './config/cors';
 import { connectDatabase } from './database/db';
 import { errorHandler } from './middleware/errorHandler';
+import { enforceCsrfProtection } from './middleware/csrf';
 
 import authRouter from './modules/auth/auth.routes';
 import businessRouter from './modules/business/business.routes';
@@ -14,6 +16,7 @@ import productRouter from './modules/product/product.routes';
 import assetRouter from './modules/asset/asset.routes';
 import invoiceRouter from './modules/invoice/invoice.routes';
 import gstInvoiceRouter from './modules/gst-invoice/gst-invoice.routes';
+import gstAnalyticsRouter from './modules/gst-analytics/gst-analytics.routes';
 import paymentAccountRouter from './modules/payment-account/payment-account.routes';
 import dashboardRouter from './modules/dashboard/dashboard.routes';
 import analyticsRouter from './modules/analytics/analytics.routes';
@@ -25,6 +28,8 @@ import vendorRouter from './modules/purchase/vendor.routes';
 import conditionRouter from './modules/condition/condition.routes';
 
 const app: Express = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
 
 // Auto-connect to database on incoming requests if disconnected
 app.use((_req, _res, next) => {
@@ -43,23 +48,10 @@ app.use(
       // Allow requests with no origin (like mobile apps, curl, or server-to-server)
       if (!origin) return callback(null, true);
 
-      const cleanOrigin = origin.trim().replace(/\/+$/, '');
-      const cleanFrontend = (env.FRONTEND_URL || '').trim().replace(/\/+$/, '');
-
-      const isExplicitMatch = Boolean(cleanFrontend && cleanOrigin === cleanFrontend);
-      const isProductionDomain =
-        cleanOrigin === 'https://invoice.jayramjienterprise.in' ||
-        cleanOrigin === 'http://invoice.jayramjienterprise.in' ||
-        cleanOrigin.endsWith('.jayramjienterprise.in');
-      const isVercelDomain = cleanOrigin.endsWith('.vercel.app');
-      const isLocalhost =
-        cleanOrigin.startsWith('http://localhost:') ||
-        cleanOrigin.startsWith('http://127.0.0.1:');
-
-      if (isExplicitMatch || isProductionDomain || isVercelDomain || isLocalhost) {
+      if (isOriginAllowed(origin)) {
         callback(null, true);
       } else {
-        console.warn(`⚠️ CORS blocked request from origin: ${origin}`);
+        console.warn(`⚠️ CORS blocked request from untrusted origin: ${origin}`);
         callback(null, false);
       }
     },
@@ -90,13 +82,18 @@ app.use(
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-XSS-Protection', '1; mode=block');
   res.setHeader('Content-Security-Policy', "default-src 'self'");
+  if (env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 });
 
 // Body parsers with payload restrictions (max 10MB)
 app.use(cookieParser());
+app.use(enforceCsrfProtection);
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -138,6 +135,7 @@ apiRouter.use('/products', productRouter);
 apiRouter.use('/assets', assetRouter);
 apiRouter.use('/invoices', invoiceRouter);
 apiRouter.use('/gst-invoices', gstInvoiceRouter);
+apiRouter.use('/gst-analytics', gstAnalyticsRouter);
 apiRouter.use('/payment-accounts', paymentAccountRouter);
 apiRouter.use('/upload-sessions', uploadSessionRouter);
 apiRouter.use('/dashboard', dashboardRouter);

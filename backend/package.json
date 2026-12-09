@@ -8,7 +8,11 @@
     "seed": "ts-node-dev --transpile-only src/database/seed.ts",
     "build": "tsc",
     "start": "node dist/server.js",
-    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js"
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
+    "test:core": "node --experimental-vm-modules node_modules/jest/bin/jest.js --testPathIgnorePatterns=src/tests/gst_pdf_rendering.test.ts --runInBand",
+    "test:pdf": "node --experimental-vm-modules node_modules/jest/bin/jest.js src/tests/gst_pdf_rendering.test.ts",
+    "test:gst": "node --experimental-vm-modules node_modules/jest/bin/jest.js src/tests/gst_calculation_engine.test.ts src/tests/gst_invoice_schema.test.ts src/tests/gst_invoice_numbering.test.ts src/tests/gst_invoice_api.test.ts src/tests/gst_invoice_lifecycle.test.ts src/tests/gst_invoice_payments.test.ts src/tests/gst_invoice_security.test.ts src/tests/gst_invoice_isolation.test.ts src/tests/gst_invoice_concurrency.test.ts src/tests/gst_document_lifecycle.test.ts src/tests/gst_public_sharing.test.ts src/tests/gst_phase7_hardening.test.ts src/tests/gst_analytics_phase8.test.ts src/tests/gst_phase9_hardening.test.ts --runInBand && npm run test:pdf",
+    "test:all": "npm run test:core && npm run test:pdf"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",

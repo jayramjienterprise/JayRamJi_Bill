@@ -99,6 +99,11 @@ export interface IInvoice extends Document {
     completedAt?: Date | null;
     errorMessage?: string | null;
   } | null;
+  paymentOperation?: {
+    operationId?: string | null;
+    startedAt?: Date | null;
+    lockExpiresAt?: Date | null;
+  } | null;
   taxMode: 'NONE' | 'EXCLUSIVE' | 'INCLUSIVE';
   defaultTaxRateBps: number;
   discount: {
@@ -403,6 +408,17 @@ const InvoiceSchema = new Schema<IInvoice>(
       ),
       default: undefined,
     },
+    paymentOperation: {
+      type: new Schema(
+        {
+          operationId: { type: String, default: null },
+          startedAt: { type: Date, default: null },
+          lockExpiresAt: { type: Date, default: null },
+        },
+        { _id: false }
+      ),
+      default: undefined,
+    },
     taxMode: { type: String, required: true, enum: ['NONE', 'EXCLUSIVE', 'INCLUSIVE'], default: 'NONE' },
     defaultTaxRateBps: { type: Number, default: 0 },
     discount: {
@@ -611,11 +627,13 @@ InvoiceSchema.index({ businessId: 1, createdAt: -1 });
 InvoiceSchema.index({ businessId: 1, status: 1 });
 InvoiceSchema.index({ businessId: 1, customerId: 1 });
 InvoiceSchema.index({ businessId: 1, invoiceType: 1, invoiceDate: -1, createdAt: -1 });
+InvoiceSchema.index({ businessId: 1, invoiceType: 1, status: 1, invoiceDate: -1 });
+InvoiceSchema.index({ businessId: 1, invoiceType: 1, status: 1, 'paymentSummary.dueAmountMinor': 1 });
 InvoiceSchema.index(
   { businessId: 1, invoiceNumber: 1 },
   {
     unique: true,
-    partialFilterExpression: { invoiceNumber: { $type: 'string' } },
+    partialFilterExpression: { invoiceNumber: { $type: 'string', $gt: '' } },
   }
 );
 

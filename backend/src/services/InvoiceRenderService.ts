@@ -1,3 +1,5 @@
+import { escapeHtml, isSafeRenderImageSrc } from './PdfSecurityHelper';
+
 export interface InvoiceRenderData {
   invoice: {
     id: string;
@@ -103,11 +105,11 @@ export class InvoiceRenderService {
     items.forEach((it) => {
       rowsHtml += `
         <tr style="height: 14.15pt;">
-          <td style="border: 1px solid black; padding: 6px; text-align: center;">${it.serialNumber}</td>
-          <td style="border: 1px solid black; padding: 6px; white-space: pre-wrap; text-align: left;">${it.description}</td>
-          <td style="border: 1px solid black; padding: 6px; text-align: center; font-weight: bold;">${it.quantity}</td>
-          <td style="border: 1px solid black; padding: 6px; text-align: right; font-weight: 600;">${(it.unitPrice || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-          <td style="border: 1px solid black; padding: 6px; text-align: right; font-weight: bold;">${(it.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
+          <td style="border: 1px solid black; padding: 6px; text-align: center;">${escapeHtml(it.serialNumber)}</td>
+          <td style="border: 1px solid black; padding: 6px; white-space: pre-wrap; text-align: left;">${escapeHtml(it.description)}</td>
+          <td style="border: 1px solid black; padding: 6px; text-align: center; font-weight: bold;">${escapeHtml(it.quantity)}</td>
+          <td style="border: 1px solid black; padding: 6px; text-align: right; font-weight: 600;">${escapeHtml((it.unitPrice || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }))}</td>
+          <td style="border: 1px solid black; padding: 6px; text-align: right; font-weight: bold;">${escapeHtml((it.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }))}</td>
         </tr>
       `;
     });
@@ -162,22 +164,22 @@ export class InvoiceRenderService {
         <td colspan="3" rowspan="${breakdownRows.length}" style="border: 1px solid black; padding: 8px; text-align: left; text-transform: uppercase;">
           <div>
             <span style="font-weight: bold; font-size: 8.5pt;">Amount In Words:-</span>
-            <p style="font-weight: bold; font-size: 8.5pt; margin: 2px 0 0 0;">${invoice.amountInWords}</p>
+            <p style="font-weight: bold; font-size: 8.5pt; margin: 2px 0 0 0;">${escapeHtml(invoice.amountInWords)}</p>
           </div>
           <div style="height: 10px;"></div>
           <div style="font-size: 8.5pt; line-height: 1.3;">
             <span style="font-weight: bold; display: block; margin-bottom: 4px;">Bank Details:-</span>
-            <div><span style="font-weight: bold;">AC Name:</span> ${business.bankDetails?.accountHolderName || '-'}</div>
-            <div><span style="font-weight: bold;">AC NO:</span> ${business.bankDetails?.accountNumber || '-'}</div>
-            <div><span style="font-weight: bold;">Branch:</span> ${business.bankDetails?.branch || '-'}</div>
-            <div><span style="font-weight: bold;">IFSC Code:</span> ${business.bankDetails?.ifsc || '-'}</div>
-            <div><span style="font-weight: bold;">PAN NO:</span> ${business.taxProfile?.pan || '-'}</div>
+            <div><span style="font-weight: bold;">AC Name:</span> ${escapeHtml(business.bankDetails?.accountHolderName || '-')}</div>
+            <div><span style="font-weight: bold;">AC NO:</span> ${escapeHtml(business.bankDetails?.accountNumber || '-')}</div>
+            <div><span style="font-weight: bold;">Branch:</span> ${escapeHtml(business.bankDetails?.branch || '-')}</div>
+            <div><span style="font-weight: bold;">IFSC Code:</span> ${escapeHtml(business.bankDetails?.ifsc || '-')}</div>
+            <div><span style="font-weight: bold;">PAN NO:</span> ${escapeHtml(business.taxProfile?.pan || '-')}</div>
           </div>
           ${Array.isArray((invoice as any).termsAndConditions) && (invoice as any).termsAndConditions.length > 0 ? `
             <div style="margin-top: 6px; padding-top: 4px; border-top: 1px dashed #666; font-size: 7pt; text-transform: uppercase; line-height: 1.25;">
               <span style="font-weight: bold; display: block; margin-bottom: 2px; text-transform: uppercase;">TERMS & CONDITIONS:-</span>
               <ol style="margin: 0; padding-left: 14px;">
-                ${(invoice as any).termsAndConditions.map((t: string) => `<li style="margin-bottom: 1px; text-transform: uppercase;">${(t || '').toUpperCase()}</li>`).join('')}
+                ${(invoice as any).termsAndConditions.map((t: string) => `<li style="margin-bottom: 1px; text-transform: uppercase;">${escapeHtml((t || '').toUpperCase())}</li>`).join('')}
               </ol>
             </div>
           ` : ''}
@@ -210,20 +212,20 @@ export class InvoiceRenderService {
 
     const sloganHtml = isJayRamJi ? `<p style="font-size: 10.5pt; font-weight: bold; margin: 0; margin-top: 2px;">YOUR SATISFACTION, OUR SUCCESS.</p>` : '';
 
-    const logoHtml = assets.logo?.secureUrl
-      ? `<img src="${assets.logo.secureUrl}" style="max-height: 32mm; max-width: 100%; object-fit: contain;" />`
+    const logoHtml = isSafeRenderImageSrc(assets.logo?.secureUrl)
+      ? `<img src="${escapeHtml(assets.logo!.secureUrl)}" style="max-height: 32mm; max-width: 100%; object-fit: contain;" />`
       : `<div style="width: 32mm; height: 20mm; border: 2px dashed #ccc; display: flex; align-items: center; justify-content: center; font-size: 11px; color: #999; font-weight: bold;">LOGO</div>`;
 
-    const signatureHtml = assets.signature?.secureUrl
-      ? `<img src="${assets.signature.secureUrl}" class="overlay-signature" />`
+    const signatureHtml = isSafeRenderImageSrc(assets.signature?.secureUrl)
+      ? `<img src="${escapeHtml(assets.signature!.secureUrl)}" class="overlay-signature" />`
       : '';
-    const stampHtml = assets.stamp?.secureUrl
-      ? `<img src="${assets.stamp.secureUrl}" class="overlay-stamp" />`
+    const stampHtml = isSafeRenderImageSrc(assets.stamp?.secureUrl)
+      ? `<img src="${escapeHtml(assets.stamp!.secureUrl)}" class="overlay-stamp" />`
       : '';
 
-    const businessPhoneStr = business.contact?.phone ? `Contact No.: ${business.contact.phone}` : '';
-    const businessEmailStr = business.contact?.email ? `Email: ${business.contact.email}` : '';
-    const businessGstinStr = business.taxProfile?.gstin ? `GSTIN: ${business.taxProfile.gstin}` : '';
+    const businessPhoneStr = business.contact?.phone ? `Contact No.: ${escapeHtml(business.contact.phone)}` : '';
+    const businessEmailStr = business.contact?.email ? `Email: ${escapeHtml(business.contact.email)}` : '';
+    const businessGstinStr = business.taxProfile?.gstin ? `GSTIN: ${escapeHtml(business.taxProfile.gstin)}` : '';
 
     const rawBusinessAddress = (business.address as any)?.displayAddress || (
       business.address?.line1
@@ -453,10 +455,10 @@ export class InvoiceRenderService {
                   ${logoHtml}
                 </td>
                 <td class="business-branding-cell">
-                  <h1 class="business-title-centered">${business.displayName || business.name}</h1>
+                  <h1 class="business-title-centered">${escapeHtml(business.displayName || business.name)}</h1>
                   ${sloganHtml}
                   <p style="font-size: ${addressFontSize}; letter-spacing: ${addressLetterSpacing}; font-weight: bold; margin: 3px 0 0 0; text-transform: uppercase; white-space: nowrap;">
-                    ${rawBusinessAddress}
+                    ${escapeHtml(rawBusinessAddress)}
                   </p>
                   <p style="font-size: 8.5pt; font-weight: bold; margin: 2px 0 0 0;">${businessPhoneStr} ${businessEmailStr} ${businessGstinStr && `| ${businessGstinStr}`}</p>
                 </td>
@@ -464,18 +466,18 @@ export class InvoiceRenderService {
             </table>
 
             <!-- Title -->
-            <div class="tax-invoice-centered">${business.invoiceTitle || 'TAX INVOICE'}</div>
+            <div class="tax-invoice-centered">${escapeHtml(business.invoiceTitle || 'TAX INVOICE')}</div>
 
             <!-- Sold To -->
             <div class="sold-to-block">
               <h4 class="sold-to-title">SOLD TO:</h4>
               <div class="customer-details-box">
-                ${customer.name}
-                ${customer.address?.line1 ? `<p>${customer.address.line1}</p>` : ''}
-                ${customer.address?.line2 ? `<p>${customer.address.line2}</p>` : ''}
-                ${(customer.address?.city || customer.address?.state) ? `<p>${[customer.address.city, customer.address.state].filter(Boolean).join(', ')}${customer.address?.postalCode ? ' - ' + customer.address.postalCode : ''}</p>` : ''}
-                ${customer.contact?.phone ? `<p>Mo: ${customer.contact.phone}</p>` : ''}
-                ${customer.taxProfile?.gstin ? `<p style="font-weight: bold; font-size: 9.5pt; margin-top: 4px;">GSTIN: ${customer.taxProfile.gstin}</p>` : ''}
+                ${escapeHtml(customer.name)}
+                ${customer.address?.line1 ? `<p>${escapeHtml(customer.address.line1)}</p>` : ''}
+                ${customer.address?.line2 ? `<p>${escapeHtml(customer.address.line2)}</p>` : ''}
+                ${(customer.address?.city || customer.address?.state) ? `<p>${escapeHtml([customer.address.city, customer.address.state].filter(Boolean).join(', '))}${customer.address?.postalCode ? ' - ' + escapeHtml(customer.address.postalCode) : ''}</p>` : ''}
+                ${customer.contact?.phone ? `<p>Mo: ${escapeHtml(customer.contact.phone)}</p>` : ''}
+                ${customer.taxProfile?.gstin ? `<p style="font-weight: bold; font-size: 9.5pt; margin-top: 4px;">GSTIN: ${escapeHtml(customer.taxProfile.gstin)}</p>` : ''}
               </div>
             </div>
 
@@ -490,9 +492,9 @@ export class InvoiceRenderService {
               </thead>
               <tbody>
                 <tr>
-                  <td>${invoice.invoiceNumber || 'DRAFT'}</td>
-                  <td>${formattedDate}</td>
-                  <td>${((invoice.paymentTerms || (business as any).invoiceSettings?.defaultPaymentTerms || (business as any).paymentTerms || 'Within 15 days clear payment') as string).toUpperCase()}</td>
+                  <td>${escapeHtml(invoice.invoiceNumber || 'DRAFT')}</td>
+                  <td>${escapeHtml(formattedDate)}</td>
+                  <td>${escapeHtml(((invoice.paymentTerms || (business as any).invoiceSettings?.defaultPaymentTerms || (business as any).paymentTerms || 'Within 15 days clear payment') as string).toUpperCase())}</td>
                 </tr>
               </tbody>
             </table>

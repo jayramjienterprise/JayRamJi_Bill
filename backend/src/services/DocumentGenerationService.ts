@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { InvoiceRenderService, InvoiceRenderData } from './InvoiceRenderService';
 import { AmcRenderService, AmcQuotationRenderData, AmcContractRenderData } from './AmcRenderService';
 import { uploadBufferToCloudinary } from './cloudinary';
+import { hardenPuppeteerPage, resolveRenderAssetsToDataUris } from './PdfSecurityHelper';
 
 const GST_PDF_RENDER_TIMEOUT_MS = 30000;
 let activeGstRenderChain: Promise<unknown> = Promise.resolve();
@@ -13,9 +14,10 @@ function enqueueGstPdfTask<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+let cachedPuppeteerModule: any = null;
+
 async function launchChromiumBrowser() {
-  const cached = (process as any).__jayramjiPuppeteerModule;
-  let puppeteerModule: any = cached;
+  let puppeteerModule: any = cachedPuppeteerModule;
   if (!puppeteerModule) {
     try {
       const dynamicImport = new Function('specifier', 'return import(specifier)') as (
@@ -37,7 +39,7 @@ async function launchChromiumBrowser() {
         );
       }
     }
-    (process as any).__jayramjiPuppeteerModule = puppeteerModule;
+    cachedPuppeteerModule = puppeteerModule;
   }
   const puppeteer = puppeteerModule.default || puppeteerModule;
   return puppeteer.launch(getBrowserLaunchOptions());
@@ -78,35 +80,46 @@ export class DocumentGenerationService {
     snapshot: { publicId: string; secureUrl: string; width: number; height: number };
     pdf: { secureUrl: string };
   }> {
-    const html = InvoiceRenderService.render(renderData);
+    const safeAssets = await resolveRenderAssetsToDataUris(renderData.assets);
+    const html = InvoiceRenderService.render({ ...renderData, assets: safeAssets });
 
-    let browser;
+    const { pngBuffer, pdfBuffer } = await enqueueGstPdfTask(async () => {
+      let browser: any;
+      try {
+        browser = await launchChromiumBrowser();
+        const page = await browser.newPage();
+        page.setDefaultTimeout(GST_PDF_RENDER_TIMEOUT_MS);
+        await hardenPuppeteerPage(page);
+        await page.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2 });
+        await page.setContent(html, { waitUntil: 'load', timeout: GST_PDF_RENDER_TIMEOUT_MS });
+
+        // 1. Generate PNG snapshot
+        const pngRawBuffer = await page.screenshot({
+          type: 'png',
+          fullPage: true,
+        });
+
+        // 2. Generate PDF
+        const pdfRawBuffer = await page.pdf({
+          format: 'A4',
+          printBackground: true,
+          margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
+        });
+
+        return {
+          pngBuffer: Buffer.from(pngRawBuffer),
+          pdfBuffer: Buffer.from(pdfRawBuffer),
+        };
+      } finally {
+        if (browser) {
+          try {
+            await browser.close();
+          } catch (_) {}
+        }
+      }
+    });
+
     try {
-      browser = await launchChromiumBrowser();
-
-      const page = await browser.newPage();
-      await page.setContent(html, { waitUntil: 'load' });
-
-      // Set standard A4 portrait width in pixels at standard device Scale factor
-      await page.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2 });
-
-      // 1. Generate PNG snapshot
-      const pngRawBuffer = await page.screenshot({
-        type: 'png',
-        fullPage: true,
-      });
-      const pngBuffer = Buffer.from(pngRawBuffer);
-
-      // 2. Generate PDF
-      const pdfRawBuffer = await page.pdf({
-        format: 'A4',
-        printBackground: true,
-        margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
-      });
-      const pdfBuffer = Buffer.from(pdfRawBuffer);
-
-      await browser.close();
-
       // 3. Upload to Cloudinary
       const folderPath = `businesses/${businessId}/invoices/${invoiceId}`;
 
@@ -134,11 +147,6 @@ export class DocumentGenerationService {
         },
       };
     } catch (error: any) {
-      if (browser) {
-        try {
-          await browser.close();
-        } catch (_) {}
-      }
       console.error('⚠️ Document generation error:', error.message);
       throw error;
     }
@@ -146,94 +154,121 @@ export class DocumentGenerationService {
   public static async generateBuffers(
     renderData: InvoiceRenderData
   ): Promise<{ pngBuffer: Buffer; pdfBuffer: Buffer }> {
-    const html = InvoiceRenderService.render(renderData);
+    const safeAssets = await resolveRenderAssetsToDataUris(renderData.assets);
+    const html = InvoiceRenderService.render({ ...renderData, assets: safeAssets });
 
-    const browser = await launchChromiumBrowser();
+    return enqueueGstPdfTask(async () => {
+      let browser: any;
+      try {
+        browser = await launchChromiumBrowser();
+        const page = await browser.newPage();
+        page.setDefaultTimeout(GST_PDF_RENDER_TIMEOUT_MS);
+        await hardenPuppeteerPage(page);
+        await page.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2 });
+        await page.setContent(html, { waitUntil: 'load', timeout: GST_PDF_RENDER_TIMEOUT_MS });
 
-    try {
-      const page = await browser.newPage();
-      await page.setContent(html, { waitUntil: 'load' });
-      await page.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2 });
+        const pngRawBuffer = await page.screenshot({
+          type: 'png',
+          fullPage: true,
+        });
+        const pngBuffer = Buffer.from(pngRawBuffer);
 
-      const pngRawBuffer = await page.screenshot({
-        type: 'png',
-        fullPage: true,
-      });
-      const pngBuffer = Buffer.from(pngRawBuffer);
+        const pdfRawBuffer = await page.pdf({
+          format: 'A4',
+          printBackground: true,
+          margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
+        });
+        const pdfBuffer = Buffer.from(pdfRawBuffer);
 
-      const pdfRawBuffer = await page.pdf({
-        format: 'A4',
-        printBackground: true,
-        margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
-      });
-      const pdfBuffer = Buffer.from(pdfRawBuffer);
-
-      return { pngBuffer, pdfBuffer };
-    } finally {
-      await browser.close();
-    }
+        return { pngBuffer, pdfBuffer };
+      } finally {
+        if (browser) {
+          try {
+            await browser.close();
+          } catch (_) {}
+        }
+      }
+    });
   }
 
   public static async generateAmcQuotationBuffers(
     renderData: AmcQuotationRenderData
   ): Promise<{ pngBuffer: Buffer; pdfBuffer: Buffer }> {
-    const html = AmcRenderService.render(renderData);
+    const safeAssets = await resolveRenderAssetsToDataUris(renderData.assets);
+    const html = AmcRenderService.render({ ...renderData, assets: safeAssets });
 
-    const browser = await launchChromiumBrowser();
+    return enqueueGstPdfTask(async () => {
+      let browser: any;
+      try {
+        browser = await launchChromiumBrowser();
+        const page = await browser.newPage();
+        page.setDefaultTimeout(GST_PDF_RENDER_TIMEOUT_MS);
+        await hardenPuppeteerPage(page);
+        await page.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2 });
+        await page.setContent(html, { waitUntil: 'load', timeout: GST_PDF_RENDER_TIMEOUT_MS });
 
-    try {
-      const page = await browser.newPage();
-      await page.setContent(html, { waitUntil: 'load' });
-      await page.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2 });
+        const pngRawBuffer = await page.screenshot({
+          type: 'png',
+          fullPage: true,
+        });
+        const pngBuffer = Buffer.from(pngRawBuffer);
 
-      const pngRawBuffer = await page.screenshot({
-        type: 'png',
-        fullPage: true,
-      });
-      const pngBuffer = Buffer.from(pngRawBuffer);
+        const pdfRawBuffer = await page.pdf({
+          format: 'A4',
+          printBackground: true,
+          margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
+        });
+        const pdfBuffer = Buffer.from(pdfRawBuffer);
 
-      const pdfRawBuffer = await page.pdf({
-        format: 'A4',
-        printBackground: true,
-        margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
-      });
-      const pdfBuffer = Buffer.from(pdfRawBuffer);
-
-      return { pngBuffer, pdfBuffer };
-    } finally {
-      await browser.close();
-    }
+        return { pngBuffer, pdfBuffer };
+      } finally {
+        if (browser) {
+          try {
+            await browser.close();
+          } catch (_) {}
+        }
+      }
+    });
   }
 
   public static async generateAmcContractBuffers(
     renderData: AmcContractRenderData
   ): Promise<{ pngBuffer: Buffer; pdfBuffer: Buffer }> {
-    const html = AmcRenderService.renderContract(renderData);
+    const safeAssets = await resolveRenderAssetsToDataUris(renderData.assets);
+    const html = AmcRenderService.renderContract({ ...renderData, assets: safeAssets });
 
-    const browser = await launchChromiumBrowser();
+    return enqueueGstPdfTask(async () => {
+      let browser: any;
+      try {
+        browser = await launchChromiumBrowser();
+        const page = await browser.newPage();
+        page.setDefaultTimeout(GST_PDF_RENDER_TIMEOUT_MS);
+        await hardenPuppeteerPage(page);
+        await page.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2 });
+        await page.setContent(html, { waitUntil: 'load', timeout: GST_PDF_RENDER_TIMEOUT_MS });
 
-    try {
-      const page = await browser.newPage();
-      await page.setContent(html, { waitUntil: 'load' });
-      await page.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2 });
+        const pngRawBuffer = await page.screenshot({
+          type: 'png',
+          fullPage: true,
+        });
+        const pngBuffer = Buffer.from(pngRawBuffer);
 
-      const pngRawBuffer = await page.screenshot({
-        type: 'png',
-        fullPage: true,
-      });
-      const pngBuffer = Buffer.from(pngRawBuffer);
+        const pdfRawBuffer = await page.pdf({
+          format: 'A4',
+          printBackground: true,
+          margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
+        });
+        const pdfBuffer = Buffer.from(pdfRawBuffer);
 
-      const pdfRawBuffer = await page.pdf({
-        format: 'A4',
-        printBackground: true,
-        margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
-      });
-      const pdfBuffer = Buffer.from(pdfRawBuffer);
-
-      return { pngBuffer, pdfBuffer };
-    } finally {
-      await browser.close();
-    }
+        return { pngBuffer, pdfBuffer };
+      } finally {
+        if (browser) {
+          try {
+            await browser.close();
+          } catch (_) {}
+        }
+      }
+    });
   }
 
   public static async generateAmcQuotationDocuments(
@@ -289,6 +324,7 @@ export class DocumentGenerationService {
         browser = await launchChromiumBrowser();
         const page = await browser.newPage();
         page.setDefaultTimeout(GST_PDF_RENDER_TIMEOUT_MS);
+        await hardenPuppeteerPage(page);
 
         await page.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2 });
         await page.setContent(html, { waitUntil: 'load', timeout: GST_PDF_RENDER_TIMEOUT_MS });

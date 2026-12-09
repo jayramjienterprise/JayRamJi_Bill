@@ -7,10 +7,15 @@ export type DatePresetOption =
   | 'TODAY'
   | 'YESTERDAY'
   | 'THIS_WEEK'
+  | 'LAST_WEEK'
   | 'THIS_MONTH'
   | 'LAST_MONTH'
   | 'THIS_QUARTER'
+  | 'LAST_QUARTER'
+  | 'THIS_FINANCIAL_YEAR'
+  | 'LAST_FINANCIAL_YEAR'
   | 'THIS_YEAR'
+  | 'ALL_TIME'
   | 'CUSTOM';
 
 interface DateFilterBarProps {
@@ -19,9 +24,10 @@ interface DateFilterBarProps {
   customTo: string;
   onFilterChange: (preset: DatePresetOption, from?: string, to?: string) => void;
   isLoading?: boolean;
+  extendedPresets?: boolean;
 }
 
-const PRESETS: Array<{ id: DatePresetOption; label: string }> = [
+const STANDARD_PRESETS: Array<{ id: DatePresetOption; label: string }> = [
   { id: 'TODAY', label: 'Today' },
   { id: 'YESTERDAY', label: 'Yesterday' },
   { id: 'THIS_WEEK', label: 'This Week' },
@@ -32,13 +38,30 @@ const PRESETS: Array<{ id: DatePresetOption; label: string }> = [
   { id: 'CUSTOM', label: 'Custom' },
 ];
 
+const EXTENDED_PRESETS: Array<{ id: DatePresetOption; label: string }> = [
+  { id: 'TODAY', label: 'Today' },
+  { id: 'YESTERDAY', label: 'Yesterday' },
+  { id: 'THIS_WEEK', label: 'This Week' },
+  { id: 'LAST_WEEK', label: 'Last Week' },
+  { id: 'THIS_MONTH', label: 'This Month' },
+  { id: 'LAST_MONTH', label: 'Last Month' },
+  { id: 'THIS_QUARTER', label: 'This Quarter' },
+  { id: 'LAST_QUARTER', label: 'Last Quarter' },
+  { id: 'THIS_FINANCIAL_YEAR', label: 'This FY (Apr–Mar)' },
+  { id: 'LAST_FINANCIAL_YEAR', label: 'Last FY' },
+  { id: 'ALL_TIME', label: 'All Time' },
+  { id: 'CUSTOM', label: 'Custom' },
+];
+
 export default function DateFilterBar({
   activePreset,
   customFrom,
   customTo,
   onFilterChange,
   isLoading = false,
+  extendedPresets = false,
 }: DateFilterBarProps) {
+  const presets = extendedPresets ? EXTENDED_PRESETS : STANDARD_PRESETS;
   const [showCustomInputs, setShowCustomInputs] = useState(activePreset === 'CUSTOM');
   const [fromInput, setFromInput] = useState(customFrom || new Date().toISOString().split('T')[0]);
   const [toInput, setToInput] = useState(customTo || new Date().toISOString().split('T')[0]);
@@ -74,7 +97,7 @@ export default function DateFilterBar({
               disabled={isLoading}
               className="w-full pl-3 pr-8 py-1.5 bg-surface-2-app border border-border-app rounded-lg text-xs font-semibold text-text-primary focus:outline-none appearance-none cursor-pointer"
             >
-              {PRESETS.map((p) => (
+              {presets.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.label}
                 </option>
@@ -94,7 +117,7 @@ export default function DateFilterBar({
             <Filter className="w-3.5 h-3.5" />
             <span>Period:</span>
           </span>
-          {PRESETS.map((p) => {
+          {presets.map((p) => {
             const isActive = activePreset === p.id && (!showCustomInputs || p.id === 'CUSTOM');
             return (
               <button

@@ -450,12 +450,17 @@ test('Phase 6.X Quick Add merges identical catalogue items into Qty and splits w
   rows = applyCatalogueQuickAdd(rows, prodA);
   assert.equal(rows.length, 6);
 
+  // Changing pricing mode (priceIncludesGst: true vs false) prevents merge -> separate row
+  rows[5] = { ...rows[5], priceIncludesGst: true };
+  rows = applyCatalogueQuickAdd(rows, prodA);
+  assert.equal(rows.length, 7);
+
   // Distinct service catalogue item appends and merges independently
   rows = applyCatalogueQuickAdd(rows, prodB);
   rows = applyCatalogueQuickAdd(rows, prodB);
-  assert.equal(rows.length, 7);
-  assert.equal(rows[6].description, 'PCB Repair');
-  assert.equal(rows[6].quantityInput, '2');
+  assert.equal(rows.length, 8);
+  assert.equal(rows[7].description, 'PCB Repair');
+  assert.equal(rows[7].quantityInput, '2');
 
   // Verify number availability endpoint request
   const originalFetch = globalThis.fetch;
@@ -473,6 +478,68 @@ test('Phase 6.X Quick Add merges identical catalogue items into Qty and splits w
     });
     assert.equal(chk.available, true);
     assert.ok(capturedUrl.endsWith('/gst-invoices/number/check?invoiceNumber=JRE-2627-0015&excludeInvoiceId=draft-9'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Phase 8 analytics ApiClient methods route scope and GST analytics params accurately', async () => {
+  const originalFetch = globalThis.fetch;
+  const captured: Array<{ url: string; init: RequestInit }> = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    captured.push({ url, init: init || {} });
+
+    if (url.includes('/gst-analytics/export')) {
+      return new Response('Invoice Number,Grand Total\r\nJRE-2627-0001,11800.00', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="gst-invoice-register-test.csv"',
+        },
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        success: true,
+        data: {
+          currency: 'INR',
+          kpis: { invoiceCount: 2 },
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    await apiClient.getAnalyticsOverview({ preset: 'THIS_MONTH', invoiceScope: 'NORMAL' });
+    await apiClient.getGstAnalyticsOverview(
+      { preset: 'THIS_FINANCIAL_YEAR', supplyType: 'INTER_STATE' },
+      { businessId: 'biz-gst-8' }
+    );
+    await apiClient.getGstHsnSacReport(
+      { preset: 'ALL_TIME', gstRateBps: 1800, search: '0402', page: 2, limit: 15 },
+      { businessId: 'biz-gst-8' }
+    );
+    const csvRes = await apiClient.downloadGstAnalyticsCsv(
+      'invoice-register',
+      { preset: 'THIS_MONTH', status: 'FINALIZED' },
+      { businessId: 'biz-gst-8' }
+    );
+
+    assert.ok(captured[0].url.includes('/analytics/overview?'));
+    assert.ok(captured[0].url.includes('invoiceScope=NORMAL'));
+    assert.ok(captured[1].url.includes('/gst-analytics/overview?'));
+    assert.ok(captured[1].url.includes('preset=THIS_FINANCIAL_YEAR'));
+    assert.ok(captured[1].url.includes('supplyType=INTER_STATE'));
+    assert.equal((captured[1].init.headers as Record<string, string>)['x-business-id'], 'biz-gst-8');
+    assert.ok(captured[2].url.includes('/gst-analytics/hsn-sac?'));
+    assert.ok(captured[2].url.includes('gstRateBps=1800'));
+    assert.ok(captured[2].url.includes('search=0402'));
+    assert.equal(csvRes.filename, 'gst-invoice-register-test.csv');
+    assert.ok(csvRes.contentType.includes('text/csv'));
   } finally {
     globalThis.fetch = originalFetch;
   }
