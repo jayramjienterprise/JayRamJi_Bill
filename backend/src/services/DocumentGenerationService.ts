@@ -4,14 +4,67 @@ import { InvoiceRenderService, InvoiceRenderData } from './InvoiceRenderService'
 import { AmcRenderService, AmcQuotationRenderData, AmcContractRenderData } from './AmcRenderService';
 import { uploadBufferToCloudinary } from './cloudinary';
 import { hardenPuppeteerPage, resolveRenderAssetsToDataUris } from './PdfSecurityHelper';
+import { AppError } from '../middleware/errorHandler';
+import { recordSecurityEvent } from './securityMonitor';
 
-const GST_PDF_RENDER_TIMEOUT_MS = 30000;
-let activeGstRenderChain: Promise<unknown> = Promise.resolve();
+const GST_PDF_RENDER_TIMEOUT_MS = 25000;
+const PDF_QUEUE_WAIT_TIMEOUT_MS = 12000;
+const MAX_CONCURRENT_PDF_RENDERS = 1;
+const MAX_PDF_QUEUE_SIZE = 15;
+
+let activePdfRenderCount = 0;
+const pendingPdfQueue: Array<{
+  fn: () => Promise<any>;
+  resolve: (value: any) => void;
+  reject: (reason?: any) => void;
+  enqueuedAt: number;
+}> = [];
+
+function drainPdfQueue() {
+  while (activePdfRenderCount < MAX_CONCURRENT_PDF_RENDERS && pendingPdfQueue.length > 0) {
+    const nextTask = pendingPdfQueue.shift()!;
+    const waitedMs = Date.now() - nextTask.enqueuedAt;
+    if (waitedMs > PDF_QUEUE_WAIT_TIMEOUT_MS) {
+      nextTask.reject(
+        new AppError('PDF rendering queue wait timeout exceeded. Please try again shortly.', 503, 'PDF_RENDERER_BUSY')
+      );
+      continue;
+    }
+
+    activePdfRenderCount += 1;
+    Promise.resolve()
+      .then(() => nextTask.fn())
+      .then((res) => nextTask.resolve(res))
+      .catch((err) => nextTask.reject(err))
+      .finally(() => {
+        activePdfRenderCount = Math.max(0, activePdfRenderCount - 1);
+        drainPdfQueue();
+      });
+  }
+}
 
 function enqueueGstPdfTask<T>(fn: () => Promise<T>): Promise<T> {
-  const next = activeGstRenderChain.then(fn, fn);
-  activeGstRenderChain = next.catch(() => undefined);
-  return next;
+  if (activePdfRenderCount >= MAX_CONCURRENT_PDF_RENDERS && pendingPdfQueue.length >= MAX_PDF_QUEUE_SIZE) {
+    recordSecurityEvent({
+      category: 'PDF',
+      eventType: 'PDF_QUEUE_SATURATED',
+      severity: 'HIGH',
+      statusCode: 503,
+      summary: `PDF queue saturated (${pendingPdfQueue.length}/${MAX_PDF_QUEUE_SIZE} queued)`,
+    }).catch(() => {});
+    return Promise.reject(
+      new AppError(
+        'PDF generation service is currently at capacity. Please retry shortly.',
+        503,
+        'PDF_RENDERER_BUSY'
+      )
+    );
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    pendingPdfQueue.push({ fn, resolve, reject, enqueuedAt: Date.now() });
+    drainPdfQueue();
+  });
 }
 
 let cachedPuppeteerModule: any = null;
@@ -72,6 +125,42 @@ function getBrowserLaunchOptions() {
 }
 
 export class DocumentGenerationService {
+  public static getPdfQueueStats() {
+    return {
+      activeRenders: activePdfRenderCount,
+      queuedRenders: pendingPdfQueue.length,
+      maxConcurrent: MAX_CONCURRENT_PDF_RENDERS,
+      maxQueued: MAX_PDF_QUEUE_SIZE,
+    };
+  }
+
+  public static async acquireDistributedRenderLock(params: {
+    lockKey: string;
+    businessId: string;
+    entityId: string;
+    revisionNumber?: number;
+    leaseMs?: number;
+  }): Promise<{ acquired: boolean; ownerToken: string | null }> {
+    const { acquireDistributedRenderLock } = await import('./pdfDistributedLock');
+    return acquireDistributedRenderLock(params);
+  }
+
+  public static async verifyDistributedRenderLockOwnership(
+    lockKey: string,
+    ownerToken: string | null
+  ): Promise<boolean> {
+    const { verifyDistributedRenderLockOwnership } = await import('./pdfDistributedLock');
+    return verifyDistributedRenderLockOwnership(lockKey, ownerToken);
+  }
+
+  public static async releaseDistributedRenderLock(
+    lockKey: string,
+    ownerToken: string | null
+  ): Promise<void> {
+    const { releaseDistributedRenderLock } = await import('./pdfDistributedLock');
+    return releaseDistributedRenderLock(lockKey, ownerToken);
+  }
+
   public static async generateDocuments(
     businessId: string,
     invoiceId: string,
@@ -127,12 +216,14 @@ export class DocumentGenerationService {
         folder: folderPath,
         public_id: 'original',
         resource_type: 'image',
+        deliveryType: 'authenticated',
       });
 
       const pdfUpload = await uploadBufferToCloudinary(pdfBuffer, {
         folder: folderPath,
         public_id: 'invoice.pdf',
         resource_type: 'raw',
+        deliveryType: 'authenticated',
       });
 
       return {
@@ -287,12 +378,14 @@ export class DocumentGenerationService {
       folder: folderPath,
       public_id: 'original',
       resource_type: 'image',
+      deliveryType: 'authenticated',
     });
 
     const pdfUpload = await uploadBufferToCloudinary(pdfBuffer, {
       folder: folderPath,
       public_id: 'quotation.pdf',
       resource_type: 'raw',
+      deliveryType: 'authenticated',
     });
 
     return {
@@ -403,11 +496,13 @@ export class DocumentGenerationService {
         folder: folderPath,
         public_id: `rev_${revisionNumber}_preview`,
         resource_type: 'image',
+        deliveryType: 'authenticated',
       }),
       uploadBufferToCloudinary(pdfBuffer, {
         folder: folderPath,
         public_id: `rev_${revisionNumber}.pdf`,
         resource_type: 'raw',
+        deliveryType: 'authenticated',
       }),
     ]);
 

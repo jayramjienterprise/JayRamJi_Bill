@@ -1,5 +1,6 @@
 import { AppError } from '../middleware/errorHandler';
 import { env } from '../config/env';
+import { fetchAuthorizedCloudinaryBuffer } from './cloudinary';
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5MB
 const IMAGE_FETCH_TIMEOUT_MS = 8000;
@@ -109,35 +110,42 @@ export async function fetchTrustedImageAsDataUri(
     );
   }
 
-  // Avoid live network calls for synthetic Cloudinary test stubs
   const parsed = new URL(trimmed);
   if (env.NODE_ENV === 'test' && parsed.pathname.startsWith('/mock-cloud/')) {
     return null;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS);
   let rawBuffer: Buffer;
-  try {
-    const res = await fetch(trimmed, {
-      method: 'GET',
-      signal: controller.signal,
-      redirect: 'error',
-    });
-    if (!res.ok) {
-      throw new AppError(`Failed to load document ${roleLabel} (HTTP ${res.status})`, 502, 'ASSET_FETCH_FAILED');
+  const authFetched = await fetchAuthorizedCloudinaryBuffer(trimmed, {
+    timeoutMs: IMAGE_FETCH_TIMEOUT_MS,
+    maxBytes: MAX_IMAGE_BYTES,
+  });
+  if (authFetched) {
+    rawBuffer = authFetched.buffer;
+  } else {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(trimmed, {
+        method: 'GET',
+        signal: controller.signal,
+        redirect: 'error',
+      });
+      if (!res.ok) {
+        throw new AppError(`Failed to load document ${roleLabel} (HTTP ${res.status})`, 502, 'ASSET_FETCH_FAILED');
+      }
+      const arrayBuf = await res.arrayBuffer();
+      rawBuffer = Buffer.from(arrayBuf);
+    } catch (err: any) {
+      if (err instanceof AppError) throw err;
+      throw new AppError(
+        `Failed to fetch document ${roleLabel}: ${err?.name === 'AbortError' ? 'Timed out' : err?.message || 'Network error'}`,
+        502,
+        'ASSET_FETCH_FAILED'
+      );
+    } finally {
+      clearTimeout(timer);
     }
-    const arrayBuf = await res.arrayBuffer();
-    rawBuffer = Buffer.from(arrayBuf);
-  } catch (err: any) {
-    if (err instanceof AppError) throw err;
-    throw new AppError(
-      `Failed to fetch document ${roleLabel}: ${err?.name === 'AbortError' ? 'Timed out' : err?.message || 'Network error'}`,
-      502,
-      'ASSET_FETCH_FAILED'
-    );
-  } finally {
-    clearTimeout(timer);
   }
 
   if (!rawBuffer || rawBuffer.length === 0 || rawBuffer.length > MAX_IMAGE_BYTES) {
@@ -195,6 +203,14 @@ export async function fetchTrustedDocumentBuffer(rawUrl: string): Promise<Buffer
   const parsed = new URL(rawUrl);
   if (env.NODE_ENV === 'test' && parsed.pathname.startsWith('/mock-cloud/')) {
     return null;
+  }
+
+  const authFetched = await fetchAuthorizedCloudinaryBuffer(rawUrl, {
+    timeoutMs: IMAGE_FETCH_TIMEOUT_MS,
+    maxBytes: 20 * 1024 * 1024,
+  });
+  if (authFetched) {
+    return authFetched.buffer;
   }
 
   const controller = new AbortController();

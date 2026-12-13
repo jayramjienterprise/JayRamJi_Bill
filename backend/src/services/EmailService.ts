@@ -1,13 +1,13 @@
-import nodemailer from 'nodemailer';
+import nodemailer, { Transporter } from 'nodemailer';
 import { env } from '../config/env';
 
 /**
  * Service managing email delivery via Gmail SMTP.
  */
 class EmailService {
-  private transporter: nodemailer.Transporter | null = null;
+  private transporter: Transporter | null = null;
 
-  private createTransporter(options?: { port?: number; secure?: boolean; useService?: boolean }): nodemailer.Transporter | null {
+  private createTransporter(options?: { port?: number; secure?: boolean; useService?: boolean }): Transporter | null {
     if (!env.EMAIL_USER || !env.EMAIL_PASS) {
       console.warn('⚠️ [EmailService] EMAIL_USER or EMAIL_PASS not configured. Email sending will be skipped.');
       return null;
@@ -49,14 +49,14 @@ class EmailService {
     });
   }
 
-  private getTransporter(): nodemailer.Transporter | null {
+  private getTransporter(): Transporter | null {
     if (!this.transporter) {
       this.transporter = this.createTransporter();
     }
     return this.transporter;
   }
 
-  private createFallbackTransporter(): nodemailer.Transporter | null {
+  private createFallbackTransporter(): Transporter | null {
     // If primary was port 465, fallback to 587 STARTTLS or service: 'gmail'
     if (env.EMAIL_PORT === 465) {
       return this.createTransporter({ port: 587, secure: false });

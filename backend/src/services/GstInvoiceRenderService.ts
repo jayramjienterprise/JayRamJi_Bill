@@ -1,5 +1,6 @@
 import { AppError } from '../middleware/errorHandler';
 import { IGstSummaryItem, SupplyType } from '../database/models/Invoice';
+import { fetchAuthorizedCloudinaryBuffer } from './cloudinary';
 import {
   GstPdfRenderInput,
   renderGstInvoiceHtml,
@@ -13,6 +14,7 @@ export interface AssetUrlRef {
   assetId?: unknown;
   cloudinaryPublicId?: string | null;
   secureUrl?: string | null;
+  deliveryType?: 'upload' | 'authenticated' | null;
 }
 
 export interface GstRenderOptions {
@@ -74,7 +76,8 @@ export function isAllowedTrustedAssetUrl(rawUrl: string): boolean {
 async function fetchTrustedImageAsDataUri(
   rawUrl: string,
   roleLabel: string,
-  customFetcher?: (url: string) => Promise<{ buffer: Buffer; contentType?: string }>
+  customFetcher?: (url: string) => Promise<{ buffer: Buffer; contentType?: string }>,
+  assetHint?: AssetUrlRef | null
 ): Promise<string> {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) {
@@ -109,32 +112,43 @@ async function fetchTrustedImageAsDataUri(
     const fetched = await customFetcher(trimmed);
     rawBuffer = fetched.buffer;
   } else {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS);
-    try {
-      const res = await fetch(trimmed, {
-        method: 'GET',
-        signal: controller.signal,
-        redirect: 'error',
-      });
-      if (!res.ok) {
+    const authFetched = await fetchAuthorizedCloudinaryBuffer(trimmed, {
+      publicId: assetHint?.cloudinaryPublicId,
+      deliveryType: assetHint?.deliveryType,
+      resourceType: 'image',
+      timeoutMs: IMAGE_FETCH_TIMEOUT_MS,
+      maxBytes: MAX_IMAGE_BYTES,
+    });
+    if (authFetched) {
+      rawBuffer = authFetched.buffer;
+    } else {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS);
+      try {
+        const res = await fetch(trimmed, {
+          method: 'GET',
+          signal: controller.signal,
+          redirect: 'error',
+        });
+        if (!res.ok) {
+          throw new AppError(
+            `Failed to load invoice ${roleLabel} (HTTP ${res.status})`,
+            502,
+            'ASSET_FETCH_FAILED'
+          );
+        }
+        const arrayBuf = await res.arrayBuffer();
+        rawBuffer = Buffer.from(arrayBuf);
+      } catch (err: any) {
+        if (err instanceof AppError) throw err;
         throw new AppError(
-          `Failed to load invoice ${roleLabel} (HTTP ${res.status})`,
+          `Failed to fetch invoice ${roleLabel}: ${err?.name === 'AbortError' ? 'Timed out' : err?.message || 'Network error'}`,
           502,
           'ASSET_FETCH_FAILED'
         );
+      } finally {
+        clearTimeout(timer);
       }
-      const arrayBuf = await res.arrayBuffer();
-      rawBuffer = Buffer.from(arrayBuf);
-    } catch (err: any) {
-      if (err instanceof AppError) throw err;
-      throw new AppError(
-        `Failed to fetch invoice ${roleLabel}: ${err?.name === 'AbortError' ? 'Timed out' : err?.message || 'Network error'}`,
-        502,
-        'ASSET_FETCH_FAILED'
-      );
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -182,13 +196,13 @@ export class GstInvoiceRenderService {
 
     const [logoDataUri, signatureDataUri, stampDataUri] = await Promise.all([
       assets.logo?.secureUrl
-        ? fetchTrustedImageAsDataUri(assets.logo.secureUrl, 'logo', assetFetcher)
+        ? fetchTrustedImageAsDataUri(assets.logo.secureUrl, 'logo', assetFetcher, assets.logo)
         : Promise.resolve(null),
       signatureUrl
-        ? fetchTrustedImageAsDataUri(signatureUrl, 'signature', assetFetcher)
+        ? fetchTrustedImageAsDataUri(signatureUrl, 'signature', assetFetcher, assets.signature)
         : Promise.resolve(null),
       stampUrl
-        ? fetchTrustedImageAsDataUri(stampUrl, 'stamp', assetFetcher)
+        ? fetchTrustedImageAsDataUri(stampUrl, 'stamp', assetFetcher, assets.stamp)
         : Promise.resolve(null),
     ]);
 

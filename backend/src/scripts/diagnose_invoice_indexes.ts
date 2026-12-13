@@ -17,6 +17,14 @@ import { InvoiceRevision } from '../database/models/InvoiceRevision';
 import { InvoiceSequence } from '../database/models/InvoiceSequence';
 import { Payment } from '../database/models/Payment';
 import { UploadSession } from '../database/models/UploadSession';
+import { AmcTechnician } from '../database/models/AmcTechnician';
+import { Asset } from '../database/models/Asset';
+import { BusinessMember } from '../database/models/BusinessMember';
+import { PasswordResetToken } from '../database/models/PasswordResetToken';
+import { PdfRenderLock } from '../database/models/PdfRenderLock';
+import { RateLimitBucket } from '../database/models/RateLimitBucket';
+import { SecurityEvent } from '../database/models/SecurityEvent';
+import { TwoFactorChallenge } from '../database/models/TwoFactorChallenge';
 
 async function runDiagnostics(): Promise<void> {
   if (!env.MONGODB_URI) {
@@ -53,6 +61,14 @@ async function runDiagnostics(): Promise<void> {
       idempotencyIndexes,
       uploadSessionIndexes,
       auditLogIndexes,
+      rateLimitIndexes,
+      pdfRenderLockIndexes,
+      twoFactorChallengeIndexes,
+      securityEventIndexes,
+      amcTechnicianIndexes,
+      assetIndexes,
+      businessMemberIndexes,
+      passwordResetIndexes,
     ] = await Promise.all([
       safeGetIndexes(Invoice.collection),
       safeGetIndexes(InvoiceSequence.collection),
@@ -61,6 +77,14 @@ async function runDiagnostics(): Promise<void> {
       safeGetIndexes(IdempotencyKey.collection),
       safeGetIndexes(UploadSession.collection),
       safeGetIndexes(AuditLog.collection),
+      safeGetIndexes(RateLimitBucket.collection),
+      safeGetIndexes(PdfRenderLock.collection),
+      safeGetIndexes(TwoFactorChallenge.collection),
+      safeGetIndexes(SecurityEvent.collection),
+      safeGetIndexes(AmcTechnician.collection),
+      safeGetIndexes(Asset.collection),
+      safeGetIndexes(BusinessMember.collection),
+      safeGetIndexes(PasswordResetToken.collection),
     ]);
 
     const printIndexes = (label: string, indexes: any[]) => {
@@ -79,6 +103,43 @@ async function runDiagnostics(): Promise<void> {
     printIndexes('IdempotencyKey', idempotencyIndexes);
     printIndexes('UploadSession', uploadSessionIndexes);
     printIndexes('AuditLog', auditLogIndexes);
+    printIndexes('RateLimitBucket', rateLimitIndexes);
+    printIndexes('PdfRenderLock', pdfRenderLockIndexes);
+    printIndexes('TwoFactorChallenge', twoFactorChallengeIndexes);
+    printIndexes('SecurityEvent', securityEventIndexes);
+    printIndexes('AmcTechnician', amcTechnicianIndexes);
+    printIndexes('Asset', assetIndexes);
+    printIndexes('BusinessMember', businessMemberIndexes);
+    printIndexes('PasswordResetToken', passwordResetIndexes);
+
+    const warnMissingSecurityIndex = (
+      indexes: any[],
+      keyJson: string,
+      opts: { unique?: boolean; ttl?: boolean; label: string }
+    ) => {
+      const idx = indexes.find((i) => JSON.stringify(i.key) === keyJson);
+      if (!idx) {
+        console.warn(`⚠️ Missing required index on ${opts.label}: ${keyJson}`);
+        return;
+      }
+      if (opts.unique && !idx.unique) {
+        console.warn(`⚠️ Expected unique index on ${opts.label}: ${keyJson}`);
+      }
+      if (opts.ttl && idx.expireAfterSeconds === undefined) {
+        console.warn(`⚠️ Expected TTL expireAfterSeconds on ${opts.label}: ${keyJson}`);
+      }
+    };
+
+    warnMissingSecurityIndex(rateLimitIndexes, '{"keyHash":1}', { unique: true, label: 'RateLimitBucket' });
+    warnMissingSecurityIndex(rateLimitIndexes, '{"expireAt":1}', { ttl: true, label: 'RateLimitBucket' });
+    warnMissingSecurityIndex(pdfRenderLockIndexes, '{"lockKey":1}', { unique: true, label: 'PdfRenderLock' });
+    warnMissingSecurityIndex(pdfRenderLockIndexes, '{"leaseExpiresAt":1}', { ttl: true, label: 'PdfRenderLock' });
+    warnMissingSecurityIndex(twoFactorChallengeIndexes, '{"challengeHash":1}', { unique: true, label: 'TwoFactorChallenge' });
+    warnMissingSecurityIndex(twoFactorChallengeIndexes, '{"expiresAt":1}', { ttl: true, label: 'TwoFactorChallenge' });
+    warnMissingSecurityIndex(securityEventIndexes, '{"createdAt":1}', { ttl: true, label: 'SecurityEvent' });
+    warnMissingSecurityIndex(businessMemberIndexes, '{"businessId":1,"userId":1}', { unique: true, label: 'BusinessMember' });
+    warnMissingSecurityIndex(passwordResetIndexes, '{"tokenHash":1}', { unique: true, label: 'PasswordResetToken' });
+    warnMissingSecurityIndex(passwordResetIndexes, '{"expiresAt":1}', { ttl: true, label: 'PasswordResetToken' });
 
     // 2. Check legacy vs typed counts
     const [totalInvoices, legacyWithoutType, normalCount, gstCount] = await Promise.all([
