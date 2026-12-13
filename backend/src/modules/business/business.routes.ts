@@ -6,7 +6,8 @@ import {
   updateInvoiceSettings,
   updatePaymentSettings,
 } from './business.controller';
-import { authenticate, requireBusiness, requireRole } from '../../middleware/auth';
+import { authenticate, requireBusiness, requireOptionalSensitiveReauth, requireRole } from '../../middleware/auth';
+import { sensitiveMutationRateLimiter } from '../../middleware/rateLimiter';
 
 const router = Router();
 
@@ -18,9 +19,9 @@ router.use(requireBusiness);
 router.get('/', getBusiness);
 
 // Write business settings (Restricted to OWNER and ADMIN roles)
-router.patch('/', requireRole(['OWNER', 'ADMIN']), updateBusiness);
+router.patch('/', requireRole(['OWNER', 'ADMIN']), sensitiveMutationRateLimiter, requireOptionalSensitiveReauth, updateBusiness);
 router.patch('/invoice-settings', requireRole(['OWNER', 'ADMIN']), updateInvoiceSettings);
-router.patch('/gst-series', requireRole(['OWNER', 'ADMIN']), updateGstSeries);
+router.patch('/gst-series', requireRole(['OWNER', 'ADMIN']), sensitiveMutationRateLimiter, requireOptionalSensitiveReauth, updateGstSeries);
 router.patch('/payment-settings', requireRole(['OWNER', 'ADMIN']), updatePaymentSettings);
 
 export default router;

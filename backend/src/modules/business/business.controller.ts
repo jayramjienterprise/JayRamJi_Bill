@@ -5,6 +5,8 @@ import { Invoice } from '../../database/models/Invoice';
 import { InvoiceSequence } from '../../database/models/InvoiceSequence';
 import { GstNumberingService, GST_SEQUENCE_KEY } from '../../services/GstNumberingService';
 import { AppError } from '../../middleware/errorHandler';
+import { recordAuditLogSafely } from '../../utils/audit-logger';
+import { extractRequestContext, recordSecurityEvent } from '../../services/securityMonitor';
 
 function maskAccountNumber(accountNumber: string | null): string | null {
   if (!accountNumber) return null;
@@ -163,6 +165,8 @@ export async function updateBusiness(req: Request, res: Response, next: NextFunc
       }
     }
 
+    const previousBusiness = await Business.findById(req.businessId).lean();
+
     const business = await Business.findByIdAndUpdate(
       req.businessId,
       { $set: updateFields },
@@ -171,6 +175,41 @@ export async function updateBusiness(req: Request, res: Response, next: NextFunc
 
     if (!business) {
       return next(new AppError('Business settings not found', 404, 'NOT_FOUND'));
+    }
+
+    if (req.user?._id) {
+      await recordAuditLogSafely({
+        businessId: String(req.businessId),
+        actorId: String(req.user._id),
+        action: validated.bankDetails ? 'BUSINESS_BANK_DETAILS_UPDATED' : 'BUSINESS_PROFILE_UPDATED',
+        entity: 'BUSINESS',
+        entityId: business._id,
+        previousState: {
+          bankDetails: previousBusiness?.bankDetails || null,
+          taxProfile: previousBusiness?.taxProfile || null,
+        },
+        newState: {
+          bankDetails: business.bankDetails || null,
+          taxProfile: business.taxProfile || null,
+        },
+      });
+      if (validated.bankDetails) {
+        const ctx = extractRequestContext(req);
+        await recordSecurityEvent({
+          businessId: String(req.businessId),
+          actorId: req.user._id,
+          actorRole: req.membership?.role || null,
+          category: 'FINANCIAL',
+          eventType: 'BANK_DETAILS_CHANGED',
+          severity: 'HIGH',
+          clientIp: ctx.clientIp,
+          correlationId: ctx.correlationId,
+          path: ctx.path,
+          method: ctx.method,
+          statusCode: 200,
+          summary: 'Business printed bank details updated',
+        });
+      }
     }
 
     res.status(200).json({
@@ -245,6 +284,18 @@ export async function updateInvoiceSettings(
       return next(new AppError('Business settings not found', 404, 'NOT_FOUND'));
     }
 
+    if (req.user?._id) {
+      await recordAuditLogSafely({
+        businessId: String(req.businessId),
+        actorId: String(req.user._id),
+        action: 'BUSINESS_INVOICE_SETTINGS_UPDATED',
+        entity: 'BUSINESS',
+        entityId: business._id,
+        previousState: { invoiceSettings: existingBusiness.invoiceSettings || null },
+        newState: { invoiceSettings: business.invoiceSettings || null },
+      });
+    }
+
     res.status(200).json({
       success: true,
       data: {
@@ -282,6 +333,18 @@ export async function updatePaymentSettings(
       return next(new AppError('Business settings not found', 404, 'NOT_FOUND'));
     }
 
+    if (req.user?._id) {
+      await recordAuditLogSafely({
+        businessId: String(req.businessId),
+        actorId: String(req.user._id),
+        action: 'BUSINESS_PAYMENT_SETTINGS_UPDATED',
+        entity: 'BUSINESS',
+        entityId: business._id,
+        previousState: null,
+        newState: { paymentSettings: business.paymentSettings || null },
+      });
+    }
+
     res.status(200).json({
       success: true,
       data: {
@@ -309,6 +372,22 @@ export async function updateGstSeries(
       nextNumber: validated.nextNumber,
       padLength: validated.padLength,
       actorId: req.user?._id,
+    });
+
+    const ctx = extractRequestContext(req);
+    await recordSecurityEvent({
+      businessId: String(req.businessId),
+      actorId: req.user?._id || null,
+      actorRole: req.membership?.role || null,
+      category: 'FINANCIAL',
+      eventType: 'GST_SERIES_CHANGED',
+      severity: 'MEDIUM',
+      clientIp: ctx.clientIp,
+      correlationId: ctx.correlationId,
+      path: ctx.path,
+      method: ctx.method,
+      statusCode: 200,
+      summary: `GST invoice numbering series updated (${validated.gstPrefix})`,
     });
 
     res.status(200).json({
