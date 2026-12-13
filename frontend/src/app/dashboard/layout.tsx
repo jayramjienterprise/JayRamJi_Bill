@@ -571,6 +571,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 <span className="hidden xs:inline sm:inline">Create Quotation</span>
               </Link>
               <Link
+                href="/dashboard/gst-invoices/create"
+                className="px-2.5 sm:px-3.5 py-1.5 bg-primary-50 hover:bg-primary-100 text-primary-800 border border-primary-300 rounded-lg text-xs font-bold transition flex items-center space-x-1 shadow-xs cursor-pointer shrink-0"
+                title="Create GST Invoice"
+              >
+                <Plus className="w-4 h-4 shrink-0 text-primary-700" />
+                <span className="hidden xs:inline sm:inline">Create GST Invoice</span>
+              </Link>
+              <Link
                 href="/dashboard/invoices/create"
                 className="px-2.5 sm:px-3.5 py-1.5 bg-primary-700 hover:bg-primary-800 text-white rounded-lg text-xs font-bold transition flex items-center space-x-1 shadow-xs cursor-pointer shrink-0"
                 title="Create Invoice"
