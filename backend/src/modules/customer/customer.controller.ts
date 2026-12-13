@@ -2,6 +2,12 @@ import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { Customer } from '../../database/models/Customer';
 import { AppError } from '../../middleware/errorHandler';
+import {
+  assertValidObjectId,
+  buildLiteralSearchRegex,
+  parseBooleanQueryParam,
+  parsePaginationParams,
+} from '../../utils/querySecurity';
 
 // Zod Validation schemas
 const customerContactSchema = z.object({
@@ -74,32 +80,27 @@ export async function createCustomer(req: Request, res: Response, next: NextFunc
  */
 export async function listCustomers(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string) || 1);
-    let limit = Math.max(1, parseInt(req.query.limit as string) || 20);
-    limit = Math.min(limit, 100); // Caps limit at 100
+    const { page, limit, skip } = parsePaginationParams(req.query as Record<string, unknown>, {
+      defaultLimit: 20,
+      maxLimit: 100,
+    });
 
-    const search = (req.query.search as string) || '';
-    const activeQuery = req.query.active;
+    const activeFlag = parseBooleanQueryParam(req.query.active, 'active');
+    const searchRegex = buildLiteralSearchRegex(req.query.search);
 
     const filter: any = { businessId: req.businessId };
+    filter.active = activeFlag !== undefined ? activeFlag : true;
 
-    if (activeQuery !== undefined) {
-      filter.active = activeQuery === 'true';
-    } else {
-      filter.active = true; // default to active only
-    }
-
-    if (search) {
+    if (searchRegex) {
       filter.$or = [
-        { name: { $regex: search, $options: 'i' } },
-        { 'contact.phone': { $regex: search, $options: 'i' } },
-        { 'contact.email': { $regex: search, $options: 'i' } },
+        { name: searchRegex },
+        { 'contact.phone': searchRegex },
+        { 'contact.email': searchRegex },
       ];
     }
 
     const total = await Customer.countDocuments(filter);
     const pages = Math.ceil(total / limit) || 1;
-    const skip = (page - 1) * limit;
 
     const customers = await Customer.find(filter)
       .sort({ name: 1 })
@@ -128,7 +129,7 @@ export async function listCustomers(req: Request, res: Response, next: NextFunct
  */
 export async function getCustomer(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { customerId } = req.params;
+    const customerId = assertValidObjectId(req.params.customerId, 'customerId');
 
     const customer = await Customer.findOne({
       _id: customerId,
@@ -155,7 +156,7 @@ export async function getCustomer(req: Request, res: Response, next: NextFunctio
  */
 export async function updateCustomer(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { customerId } = req.params;
+    const customerId = assertValidObjectId(req.params.customerId, 'customerId');
     const validated = updateCustomerSchema.parse(req.body);
 
     // Build subdocument path updates to prevent wiping out other keys during save
@@ -196,7 +197,7 @@ export async function updateCustomer(req: Request, res: Response, next: NextFunc
  */
 export async function deactivateCustomer(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { customerId } = req.params;
+    const customerId = assertValidObjectId(req.params.customerId, 'customerId');
 
     const customer = await Customer.findOneAndUpdate(
       { _id: customerId, businessId: req.businessId },

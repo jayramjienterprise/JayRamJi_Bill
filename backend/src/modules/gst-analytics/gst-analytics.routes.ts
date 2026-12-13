@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authenticate, requireBusiness, requireRole } from '../../middleware/auth';
+import { analyticsExportRateLimiter } from '../../middleware/rateLimiter';
 import { validateRequest } from '../../middleware/requestValidator';
 import {
   exportGstAnalyticsCsv,
@@ -38,6 +39,6 @@ router.get('/products', validateRequest(gstAnalyticsQuerySchema), getGstProductR
 router.get('/outstanding', validateRequest(gstAnalyticsQuerySchema), getGstOutstandingReport);
 router.get('/invoice-register', validateRequest(gstAnalyticsQuerySchema), getGstInvoiceRegister);
 router.get('/reconciliation-summary', requireRole(['OWNER', 'ADMIN']), getGstReconciliationSummary);
-router.get('/export', validateRequest(gstAnalyticsExportSchema), exportGstAnalyticsCsv);
+router.get('/export', analyticsExportRateLimiter, validateRequest(gstAnalyticsExportSchema), exportGstAnalyticsCsv);
 
 export default router;

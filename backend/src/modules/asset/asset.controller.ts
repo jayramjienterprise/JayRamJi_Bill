@@ -3,28 +3,14 @@ import { Types } from 'mongoose';
 import { z } from 'zod';
 import { Asset } from '../../database/models/Asset';
 import { AppError } from '../../middleware/errorHandler';
-import { cloudinary, isCloudinaryConfigured } from '../../services/cloudinary';
-import { UploadApiResponse } from 'cloudinary';
+import { uploadBufferToCloudinary, isCloudinaryConfigured } from '../../services/cloudinary';
+import { validateAndProcessUpload } from '../../services/fileSecurity';
+import { recordAuditLogSafely } from '../../utils/audit-logger';
 
 // Zod schemas
 const uploadAssetBodySchema = z.object({
   type: z.enum(['LOGO', 'STAMP', 'SIGNATURE', 'OTHER']),
 });
-
-/**
- * Helper to stream buffer upload to Cloudinary
- */
-function uploadFromBuffer(buffer: Buffer, options: any): Promise<UploadApiResponse> {
-  return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream(options, (error, result) => {
-      if (error) return reject(error);
-      if (!result) return reject(new Error('Cloudinary upload stream returned empty response'));
-      resolve(result);
-    });
-    stream.write(buffer);
-    stream.end();
-  });
-}
 
 /**
  * Handles multipart file upload and creates asset record scoped to active business
@@ -38,79 +24,67 @@ export async function uploadAsset(req: Request, res: Response, next: NextFunctio
     const validated = uploadAssetBodySchema.parse(req.body);
     const type = validated.type;
 
-    // File Validation: size, format, MIME type
-    const allowedMimeTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
-    const allowedExtensions = ['png', 'jpg', 'jpeg', 'webp'];
+    const validatedFile = await validateAndProcessUpload(req.file, {
+      purpose: 'IMAGE_ONLY',
+      maxSizeBytes: 5 * 1024 * 1024,
+    });
 
-    const fileExt = req.file.originalname.split('.').pop()?.toLowerCase();
-    if (!fileExt || !allowedExtensions.includes(fileExt)) {
-      return next(new AppError('Only PNG, JPG, JPEG, and WEBP image extensions are allowed', 400, 'BAD_REQUEST'));
-    }
-
-    if (!allowedMimeTypes.includes(req.file.mimetype)) {
-      return next(new AppError('Invalid image MIME type format', 400, 'BAD_REQUEST'));
-    }
-
-    // Limit size at 5MB
-    const maxSizeBytes = 5 * 1024 * 1024;
-    if (req.file.size > maxSizeBytes) {
-      return next(new AppError('File size exceeds the maximum limit of 5MB', 400, 'BAD_REQUEST'));
-    }
+    const deliveryType: 'upload' | 'authenticated' = type === 'LOGO' ? 'upload' : 'authenticated';
+    const purpose =
+      type === 'LOGO'
+        ? 'BRANDING_LOGO'
+        : type === 'STAMP'
+          ? 'BRANDING_STAMP'
+          : type === 'SIGNATURE'
+            ? 'BRANDING_SIGNATURE'
+            : 'OTHER';
 
     let secureUrl = '';
     let cloudinaryPublicId = '';
-    let width: number | null = null;
-    let height: number | null = null;
-    let format: string | null = fileExt;
+    let width: number | null = validatedFile.width;
+    let height: number | null = validatedFile.height;
+    let format: string | null = validatedFile.ext;
     let version: number | null = null;
 
-    if (isCloudinaryConfigured) {
+    const shouldUseTestMockCloud =
+      process.env.NODE_ENV === 'test' && process.env.FORCE_REAL_CLOUDINARY !== 'true';
+
+    if (shouldUseTestMockCloud || isCloudinaryConfigured) {
       try {
-        // Construct predictable business-scoped public ID:
-        // businesses/{businessId}/assets/{type}/{timestamp}
         const folderPath = `businesses/${req.businessId}/assets/${type.toLowerCase()}`;
         const publicId = `${Date.now()}`;
 
-        const uploadResult = await uploadFromBuffer(req.file.buffer, {
+        const uploadResult = await uploadBufferToCloudinary(validatedFile.buffer, {
           folder: folderPath,
           public_id: publicId,
           resource_type: 'image',
+          deliveryType,
+          format: validatedFile.ext,
         });
 
         secureUrl = uploadResult.secure_url;
         cloudinaryPublicId = uploadResult.public_id;
-        width = uploadResult.width;
-        height = uploadResult.height;
-        format = uploadResult.format;
-        version = uploadResult.version;
+        width = uploadResult.width ?? width;
+        height = uploadResult.height ?? height;
+        format = uploadResult.format || validatedFile.ext;
+        version = uploadResult.version ?? 1;
       } catch (uploadErr: any) {
-        if (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test') {
-          console.warn(
-            `⚠️ WARNING: Cloudinary upload failed (${uploadErr.message || 'Unknown network error'}). Falling back to mock URL mode for development.`
-          );
-          cloudinaryPublicId = `mock_businesses_${req.businessId}_assets_${type.toLowerCase()}_${Date.now()}`;
-          secureUrl = `https://res.cloudinary.com/mock-cloud/image/upload/v1/${cloudinaryPublicId}.png`;
-          width = 400;
-          height = 150;
-          version = 1;
-        } else {
-          return next(
-            new AppError(
-              `Failed to upload asset to Cloudinary: ${uploadErr.message || 'Unknown network error'}`,
-              502,
-              'BAD_GATEWAY'
-            )
-          );
-        }
+        return next(
+          new AppError(
+            `Failed to upload asset to Cloudinary: ${uploadErr.message || 'Unknown network error'}`,
+            502,
+            'BAD_GATEWAY'
+          )
+        );
       }
     } else {
-      // Fallback offline mock mode
-      console.warn('⚠️ Cloudinary is offline. Generating mock URL paths.');
-      cloudinaryPublicId = `mock_businesses_${req.businessId}_assets_${type.toLowerCase()}_${Date.now()}`;
-      secureUrl = `https://res.cloudinary.com/mock-cloud/image/upload/v1/${cloudinaryPublicId}.png`;
-      width = 400;
-      height = 150;
-      version = 1;
+      return next(
+        new AppError(
+          'Cloud asset storage is not configured. Configure Cloudinary credentials before uploading assets.',
+          503,
+          'CLOUD_STORAGE_UNAVAILABLE'
+        )
+      );
     }
 
     // Create asset metadata in DB (only one can be active at a time for LOGO, STAMP, SIGNATURE)
@@ -126,6 +100,17 @@ export async function uploadAsset(req: Request, res: Response, next: NextFunctio
       type,
       cloudinaryPublicId,
       secureUrl,
+      deliveryType,
+      resourceType: 'image',
+      purpose,
+      mimeType: validatedFile.mimeType,
+      sizeBytes: validatedFile.sizeBytes,
+      sanitizedFilename: validatedFile.sanitizedFilename,
+      sha256: validatedFile.sha256,
+      uploadedBy: req.user?._id || null,
+      parentEntityType: 'BUSINESS',
+      parentEntityId: req.businessId ? new Types.ObjectId(req.businessId) : null,
+      status: 'ACTIVE',
       format,
       width,
       height,
@@ -135,6 +120,23 @@ export async function uploadAsset(req: Request, res: Response, next: NextFunctio
         type === 'STAMP' &&
         (req.body?.includesSignature === true || req.body?.includesSignature === 'true'),
     });
+
+    if (req.user?._id && req.businessId) {
+      await recordAuditLogSafely({
+        businessId: req.businessId,
+        actorId: String(req.user._id),
+        action: 'ASSET_UPLOADED',
+        entity: 'ASSET',
+        entityId: asset._id,
+        eventKey: `ASSET_UPLOADED:${asset._id.toString()}`,
+        newState: {
+          type: asset.type,
+          deliveryType,
+          sizeBytes: validatedFile.sizeBytes,
+          sanitizedFilename: validatedFile.sanitizedFilename,
+        },
+      });
+    }
 
     res.status(201).json({
       success: true,
@@ -223,12 +225,24 @@ export async function deactivateAsset(req: Request, res: Response, next: NextFun
 
     const asset = await Asset.findOneAndUpdate(
       { _id: assetId, businessId: req.businessId },
-      { $set: { active: false } },
+      { $set: { active: false, status: 'ARCHIVED' } },
       { new: true }
     );
 
     if (!asset) {
       return next(new AppError('Asset record not found', 404, 'NOT_FOUND'));
+    }
+
+    if (req.user?._id && req.businessId) {
+      await recordAuditLogSafely({
+        businessId: req.businessId,
+        actorId: String(req.user._id),
+        action: 'ASSET_DEACTIVATED',
+        entity: 'ASSET',
+        entityId: asset._id,
+        eventKey: `ASSET_DEACTIVATED:${asset._id.toString()}:${Date.now()}`,
+        newState: { active: false, status: 'ARCHIVED' },
+      });
     }
 
     res.status(200).json({

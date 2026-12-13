@@ -2,29 +2,14 @@ import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import QRCode from 'qrcode';
-import { v2 as cloudinary } from 'cloudinary';
 import { Invoice } from '../../database/models/Invoice';
 import { UploadSession } from '../../database/models/UploadSession';
 import { Business } from '../../database/models/Business';
 import { AppError } from '../../middleware/errorHandler';
 import { env } from '../../config/env';
-import { validateProofFileMagicAndSize } from '../gst-invoice/gst-invoice.service';
-
-// Determine if Cloudinary is fully configured
-const isCloudinaryConfigured = Boolean(
-  env.CLOUDINARY_CLOUD_NAME &&
-  env.CLOUDINARY_API_KEY &&
-  env.CLOUDINARY_API_SECRET
-);
-
-if (isCloudinaryConfigured) {
-  cloudinary.config({
-    cloud_name: env.CLOUDINARY_CLOUD_NAME,
-    api_key: env.CLOUDINARY_API_KEY,
-    api_secret: env.CLOUDINARY_API_SECRET,
-    secure: true,
-  });
-}
+import { assertValidObjectId } from '../../utils/querySecurity';
+import { isCloudinaryConfigured, uploadBufferToCloudinary } from '../../services/cloudinary';
+import { validateAndProcessUpload } from '../../services/fileSecurity';
 
 function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
@@ -110,8 +95,9 @@ export async function createUploadSession(req: Request, res: Response, next: Nex
  */
 export async function getUploadSessionStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    const id = assertValidObjectId(req.params.id, 'sessionId');
     const session = await UploadSession.findOne({
-      _id: req.params.id,
+      _id: id,
       businessId: req.businessId,
     });
 
@@ -148,8 +134,9 @@ export async function getUploadSessionStatus(req: Request, res: Response, next: 
  */
 export async function cancelUploadSession(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    const id = assertValidObjectId(req.params.id, 'sessionId');
     const session = await UploadSession.findOne({
-      _id: req.params.id,
+      _id: id,
       businessId: req.businessId,
     });
 
@@ -246,9 +233,37 @@ export async function uploadPublicProof(req: Request, res: Response, next: NextF
       return next(new AppError('No proof file provided for upload', 400, 'NO_FILE'));
     }
 
-    const fileExt = validateProofFileMagicAndSize(req.file);
     const tokenHash = hashToken(rawToken);
     const now = new Date();
+
+    // Check token existence, expiry, and state BEFORE heavy image/PDF decoding
+    const preCheck = await UploadSession.findOne({ tokenHash });
+    if (!preCheck) {
+      return next(new AppError('Upload session not found or link is invalid', 404, 'NOT_FOUND'));
+    }
+    if (now > preCheck.expiresAt) {
+      if (['CREATED', 'SCANNED', 'UPLOADING'].includes(preCheck.status)) {
+        preCheck.status = 'EXPIRED';
+        await preCheck.save();
+      }
+      return next(new AppError('This upload session has expired', 410, 'SESSION_EXPIRED'));
+    }
+    if (preCheck.status === 'CANCELLED') {
+      return next(new AppError('This upload session was cancelled', 400, 'SESSION_CANCELLED'));
+    }
+    if (preCheck.status === 'COMPLETED') {
+      return next(new AppError('This upload session has already been completed', 400, 'SESSION_ALREADY_COMPLETED'));
+    }
+    if (preCheck.status === 'UPLOADING') {
+      return next(new AppError('An upload is already in progress for this session', 409, 'SESSION_UPLOAD_IN_PROGRESS'));
+    }
+
+    // Validate and sanitize file before claiming session state
+    const validatedFile = await validateAndProcessUpload(req.file, {
+      purpose: 'PROOF',
+      maxSizeBytes: 10 * 1024 * 1024,
+      maxPdfPages: 25,
+    });
 
     // Atomically claim the upload session so concurrent uploads on the same QR token cannot race
     const session = await UploadSession.findOneAndUpdate(
@@ -287,38 +302,25 @@ export async function uploadPublicProof(req: Request, res: Response, next: NextF
 
     let secureUrl = '';
     let publicId = '';
-    let format = fileExt;
+    let format = validatedFile.ext;
 
     const shouldUseTestMockCloud =
       process.env.NODE_ENV === 'test' && process.env.FORCE_REAL_CLOUDINARY !== 'true';
 
-    if (shouldUseTestMockCloud) {
-      publicId = `proof_${session.businessId}_${Date.now()}`;
-      secureUrl = `https://res.cloudinary.com/mock-cloud/image/upload/v1/${publicId}.${fileExt}`;
-    } else if (isCloudinaryConfigured) {
+    if (shouldUseTestMockCloud || isCloudinaryConfigured) {
       try {
         const folderPath = `businesses/${session.businessId}/proofs`;
-        const resourceType = req.file.mimetype === 'application/pdf' ? 'raw' : 'image';
-        const uploadResult: any = await new Promise((resolve, reject) => {
-          const stream = cloudinary.uploader.upload_stream(
-            {
-              folder: folderPath,
-              public_id: `proof_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-              resource_type: resourceType,
-            },
-            (error, result) => {
-              if (error) return reject(error);
-              if (!result) return reject(new Error('Cloudinary returned empty result'));
-              resolve(result);
-            }
-          );
-          stream.write(req.file!.buffer);
-          stream.end();
+        const uploadResult = await uploadBufferToCloudinary(validatedFile.buffer, {
+          folder: folderPath,
+          public_id: `proof_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+          resource_type: validatedFile.resourceType,
+          deliveryType: 'authenticated',
+          format: validatedFile.ext,
         });
 
         secureUrl = uploadResult.secure_url;
         publicId = uploadResult.public_id;
-        format = uploadResult.format || fileExt;
+        format = uploadResult.format || validatedFile.ext;
       } catch (uploadErr: any) {
         session.status = 'FAILED';
         await session.save().catch(() => {});
@@ -334,14 +336,18 @@ export async function uploadPublicProof(req: Request, res: Response, next: NextF
       publicId,
       secureUrl,
       format,
-      fileType: req.file.mimetype,
-      originalFilename: req.file.originalname,
+      fileType: validatedFile.mimeType,
+      originalFilename: validatedFile.sanitizedFilename,
+      sizeBytes: validatedFile.sizeBytes,
+      sha256: validatedFile.sha256,
+      deliveryType: 'authenticated' as const,
+      resourceType: validatedFile.resourceType,
       uploadedAt: new Date(),
     };
 
     const completed = await UploadSession.findOneAndUpdate(
       { _id: session._id, status: 'UPLOADING' },
-      { $set: { proof, status: 'COMPLETED', completedAt: new Date() } },
+      { $set: { proof, deliveryType: 'authenticated', status: 'COMPLETED', completedAt: new Date() } },
       { new: true }
     );
 
@@ -372,42 +378,43 @@ export async function directProofUpload(req: Request, res: Response, next: NextF
       return next(new AppError('No proof file provided', 400, 'NO_FILE'));
     }
 
-    const fileExt = validateProofFileMagicAndSize(req.file);
+    const validatedFile = await validateAndProcessUpload(req.file, {
+      purpose: 'PROOF',
+      maxSizeBytes: 10 * 1024 * 1024,
+      maxPdfPages: 25,
+    });
+
+    const rawInvoiceId = typeof req.body?.invoiceId === 'string' && mongoose.Types.ObjectId.isValid(req.body.invoiceId)
+      ? req.body.invoiceId
+      : null;
+    if (rawInvoiceId) {
+      const invoiceExists = await Invoice.exists({ _id: rawInvoiceId, businessId: req.businessId });
+      if (!invoiceExists) {
+        return next(new AppError('Invoice not found in active business workspace', 404, 'NOT_FOUND'));
+      }
+    }
 
     let secureUrl = '';
     let publicId = '';
-    let format = fileExt;
+    let format = validatedFile.ext;
 
     const shouldUseTestMockCloud =
       process.env.NODE_ENV === 'test' && process.env.FORCE_REAL_CLOUDINARY !== 'true';
 
-    if (shouldUseTestMockCloud) {
-      publicId = `proof_${req.businessId}_${Date.now()}`;
-      secureUrl = `https://res.cloudinary.com/mock-cloud/image/upload/v1/${publicId}.${fileExt}`;
-    } else if (isCloudinaryConfigured) {
+    if (shouldUseTestMockCloud || isCloudinaryConfigured) {
       try {
         const folderPath = `businesses/${req.businessId}/proofs`;
-        const resourceType = req.file.mimetype === 'application/pdf' ? 'raw' : 'image';
-        const uploadResult: any = await new Promise((resolve, reject) => {
-          const stream = cloudinary.uploader.upload_stream(
-            {
-              folder: folderPath,
-              public_id: `proof_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-              resource_type: resourceType,
-            },
-            (error, result) => {
-              if (error) return reject(error);
-              if (!result) return reject(new Error('Cloudinary returned empty result'));
-              resolve(result);
-            }
-          );
-          stream.write(req.file!.buffer);
-          stream.end();
+        const uploadResult = await uploadBufferToCloudinary(validatedFile.buffer, {
+          folder: folderPath,
+          public_id: `proof_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+          resource_type: validatedFile.resourceType,
+          deliveryType: 'authenticated',
+          format: validatedFile.ext,
         });
 
         secureUrl = uploadResult.secure_url;
         publicId = uploadResult.public_id;
-        format = uploadResult.format || fileExt;
+        format = uploadResult.format || validatedFile.ext;
       } catch (uploadErr: any) {
         return next(new AppError(`Cloud storage upload failed: ${uploadErr.message}`, 502, 'UPLOAD_FAILED'));
       }
@@ -419,15 +426,35 @@ export async function directProofUpload(req: Request, res: Response, next: NextF
       publicId,
       secureUrl,
       format,
-      fileType: req.file.mimetype,
-      originalFilename: req.file.originalname,
+      fileType: validatedFile.mimeType,
+      originalFilename: validatedFile.sanitizedFilename,
+      sizeBytes: validatedFile.sizeBytes,
+      sha256: validatedFile.sha256,
+      deliveryType: 'authenticated' as const,
+      resourceType: validatedFile.resourceType,
       uploadedAt: new Date(),
     };
+
+    const directSession = await UploadSession.create({
+      businessId: req.businessId,
+      invoiceId: rawInvoiceId || null,
+      tokenHash: hashToken(crypto.randomBytes(32).toString('hex')),
+      metadata: { method: null, invoiceNumber: null, amountMinor: null, customerName: null },
+      status: 'COMPLETED',
+      uploadChannel: 'DIRECT',
+      purpose: 'PAYMENT_PROOF',
+      deliveryType: 'authenticated',
+      proof,
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      createdBy: req.user?._id,
+      completedAt: new Date(),
+    });
 
     res.status(200).json({
       success: true,
       message: 'Payment proof uploaded successfully',
       data: {
+        sessionId: directSession._id,
         proof,
       },
     });

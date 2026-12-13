@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { authenticate, requireBusiness, requireRole } from '../../middleware/auth';
+import { authenticate, requireBusiness, requireOptionalSensitiveReauth, requireRole } from '../../middleware/auth';
+import { sensitiveMutationRateLimiter } from '../../middleware/rateLimiter';
 import {
   listPaymentAccounts,
   getPaymentAccount,
@@ -16,10 +17,10 @@ router.use(authenticate);
 router.use(requireBusiness);
 
 router.get('/', listPaymentAccounts);
-router.post('/', requireRole(['OWNER', 'ADMIN']), createPaymentAccount);
+router.post('/', requireRole(['OWNER', 'ADMIN']), sensitiveMutationRateLimiter, requireOptionalSensitiveReauth, createPaymentAccount);
 router.get('/:id', getPaymentAccount);
-router.patch('/:id', requireRole(['OWNER', 'ADMIN']), updatePaymentAccount);
-router.post('/:id/deactivate', requireRole(['OWNER', 'ADMIN']), deactivatePaymentAccount);
-router.post('/:id/activate', requireRole(['OWNER', 'ADMIN']), activatePaymentAccount);
+router.patch('/:id', requireRole(['OWNER', 'ADMIN']), sensitiveMutationRateLimiter, requireOptionalSensitiveReauth, updatePaymentAccount);
+router.post('/:id/deactivate', requireRole(['OWNER', 'ADMIN']), sensitiveMutationRateLimiter, requireOptionalSensitiveReauth, deactivatePaymentAccount);
+router.post('/:id/activate', requireRole(['OWNER', 'ADMIN']), sensitiveMutationRateLimiter, requireOptionalSensitiveReauth, activatePaymentAccount);
 
 export default router;

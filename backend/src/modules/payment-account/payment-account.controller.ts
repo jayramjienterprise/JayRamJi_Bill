@@ -3,6 +3,9 @@ import { z } from 'zod';
 import { PaymentAccount } from '../../database/models/PaymentAccount';
 import { Asset } from '../../database/models/Asset';
 import { AppError } from '../../middleware/errorHandler';
+import { recordAuditLogSafely } from '../../utils/audit-logger';
+import { extractRequestContext, recordSecurityEvent } from '../../services/securityMonitor';
+import { assertValidObjectId, parseBooleanQueryParam, parseStringQueryParam } from '../../utils/querySecurity';
 
 // Zod validation schemas
 const createPaymentAccountSchema = z.object({
@@ -28,12 +31,14 @@ export async function listPaymentAccounts(req: Request, res: Response, next: Nex
   try {
     const filter: any = { businessId: req.businessId };
 
-    if (req.query.active !== undefined) {
-      filter.active = req.query.active === 'true';
+    const activeFlag = parseBooleanQueryParam(req.query.active, 'active');
+    if (activeFlag !== undefined) {
+      filter.active = activeFlag;
     }
 
-    if (req.query.type) {
-      filter.type = String(req.query.type).toUpperCase();
+    const typeFilter = parseStringQueryParam(req.query.type, 'type', ['BANK', 'UPI', 'CASH'], { upperCase: true });
+    if (typeFilter) {
+      filter.type = typeFilter;
     }
 
     const accounts = await PaymentAccount.find(filter).sort({ isDefault: -1, createdAt: -1 });
@@ -51,8 +56,9 @@ export async function listPaymentAccounts(req: Request, res: Response, next: Nex
 
 export async function getPaymentAccount(req: Request, res: Response, next: NextFunction) {
   try {
+    const id = assertValidObjectId(req.params.id, 'paymentAccountId');
     const account = await PaymentAccount.findOne({
-      _id: req.params.id,
+      _id: id,
       businessId: req.businessId,
     });
 
@@ -82,12 +88,31 @@ export async function createPaymentAccount(req: Request, res: Response, next: Ne
       maskedAccountNumber = `••••${last4}`;
     }
 
-    let resolvedQrUrl = parsed.qrAssetUrl || null;
+    let resolvedQrUrl: string | null = null;
     if (parsed.qrAssetId) {
-      const qrAsset = await Asset.findOne({ _id: parsed.qrAssetId, businessId: req.businessId });
-      if (qrAsset) {
-        resolvedQrUrl = qrAsset.secureUrl;
+      const qrAssetObjectId = assertValidObjectId(parsed.qrAssetId, 'qrAssetId');
+      const qrAsset = await Asset.findOne({
+        _id: qrAssetObjectId,
+        businessId: req.businessId,
+      });
+      if (!qrAsset) {
+        throw new AppError('Referenced QR asset not found in this business workspace', 404, 'ASSET_NOT_FOUND');
       }
+      resolvedQrUrl = qrAsset.secureUrl;
+    } else if (parsed.qrAssetUrl) {
+      // Raw QR URLs must correspond to an existing Asset owned by this business
+      const matchedAsset = await Asset.findOne({
+        businessId: req.businessId,
+        secureUrl: parsed.qrAssetUrl,
+      });
+      if (!matchedAsset) {
+        throw new AppError(
+          'Payment QR image must reference an uploaded business asset (qrAssetId)',
+          400,
+          'INVALID_QR_ASSET'
+        );
+      }
+      resolvedQrUrl = matchedAsset.secureUrl;
     }
 
     // Generate smart display name if not explicitly provided
@@ -129,6 +154,23 @@ export async function createPaymentAccount(req: Request, res: Response, next: Ne
       active: true,
     });
 
+    if (req.user?._id) {
+      await recordAuditLogSafely({
+        businessId: String(req.businessId),
+        actorId: String(req.user._id),
+        action: 'PAYMENT_ACCOUNT_CREATED',
+        entity: 'BUSINESS',
+        entityId: account._id,
+        eventKey: `PAYMENT_ACCOUNT_CREATED:${account._id.toString()}`,
+        previousState: null,
+        newState: {
+          name: account.name,
+          type: account.type,
+          hasQrAsset: Boolean(account.qrAssetUrl),
+        },
+      });
+    }
+
     res.status(201).json({
       success: true,
       data: {
@@ -142,14 +184,24 @@ export async function createPaymentAccount(req: Request, res: Response, next: Ne
 
 export async function updatePaymentAccount(req: Request, res: Response, next: NextFunction) {
   try {
+    const id = assertValidObjectId(req.params.id, 'paymentAccountId');
     const account = await PaymentAccount.findOne({
-      _id: req.params.id,
+      _id: id,
       businessId: req.businessId,
     });
 
     if (!account) {
       throw new AppError('Payment account not found', 404, 'NOT_FOUND');
     }
+
+    const previousState = {
+      name: account.name,
+      type: account.type,
+      upiId: account.upiId,
+      qrAssetId: account.qrAssetId,
+      qrAssetUrl: account.qrAssetUrl,
+      active: account.active,
+    };
 
     const parsed = updatePaymentAccountSchema.parse(req.body);
 
@@ -172,14 +224,36 @@ export async function updatePaymentAccount(req: Request, res: Response, next: Ne
     }
 
     if (parsed.qrAssetId !== undefined) {
-      account.qrAssetId = parsed.qrAssetId;
-      if (parsed.qrAssetId) {
-        const qrAsset = await Asset.findOne({ _id: parsed.qrAssetId, businessId: req.businessId });
-        if (qrAsset) account.qrAssetUrl = qrAsset.secureUrl;
+      if (parsed.qrAssetId === null || parsed.qrAssetId === '') {
+        account.qrAssetId = null;
+        account.qrAssetUrl = null;
+      } else {
+        const qrAssetObjectId = assertValidObjectId(parsed.qrAssetId, 'qrAssetId');
+        const qrAsset = await Asset.findOne({ _id: qrAssetObjectId, businessId: req.businessId });
+        if (!qrAsset) {
+          throw new AppError('Referenced QR asset not found in this business workspace', 404, 'ASSET_NOT_FOUND');
+        }
+        account.qrAssetId = String(qrAsset._id);
+        account.qrAssetUrl = qrAsset.secureUrl;
       }
-    }
-    if (parsed.qrAssetUrl !== undefined) {
-      account.qrAssetUrl = parsed.qrAssetUrl;
+    } else if (parsed.qrAssetUrl !== undefined) {
+      if (parsed.qrAssetUrl === null || parsed.qrAssetUrl === '') {
+        account.qrAssetUrl = null;
+      } else if (parsed.qrAssetUrl !== account.qrAssetUrl) {
+        const matchedAsset = await Asset.findOne({
+          businessId: req.businessId,
+          secureUrl: parsed.qrAssetUrl,
+        });
+        if (!matchedAsset) {
+          throw new AppError(
+            'Payment QR image must reference an uploaded business asset (qrAssetId)',
+            400,
+            'INVALID_QR_ASSET'
+          );
+        }
+        account.qrAssetId = String(matchedAsset._id);
+        account.qrAssetUrl = matchedAsset.secureUrl;
+      }
     }
 
     if (parsed.displayName !== undefined && parsed.displayName.trim().length > 0) {
@@ -197,6 +271,44 @@ export async function updatePaymentAccount(req: Request, res: Response, next: Ne
 
     await account.save();
 
+    if (req.user?._id) {
+      const qrChanged =
+        previousState.qrAssetUrl !== account.qrAssetUrl || previousState.qrAssetId !== account.qrAssetId;
+      await recordAuditLogSafely({
+        businessId: String(req.businessId),
+        actorId: String(req.user._id),
+        action: qrChanged ? 'PAYMENT_ACCOUNT_QR_UPDATED' : 'PAYMENT_ACCOUNT_UPDATED',
+        entity: 'BUSINESS',
+        entityId: account._id,
+        previousState,
+        newState: {
+          name: account.name,
+          type: account.type,
+          upiId: account.upiId,
+          qrAssetId: account.qrAssetId,
+          qrAssetUrl: account.qrAssetUrl,
+          active: account.active,
+        },
+      });
+      const ctx = extractRequestContext(req);
+      await recordSecurityEvent({
+        businessId: String(req.businessId),
+        actorId: req.user._id,
+        actorRole: req.membership?.role || null,
+        category: 'FINANCIAL',
+        eventType: 'PAYMENT_ACCOUNT_CHANGED',
+        severity: 'HIGH',
+        clientIp: ctx.clientIp,
+        correlationId: ctx.correlationId,
+        path: ctx.path,
+        method: ctx.method,
+        statusCode: 200,
+        summary: qrChanged
+          ? `Payment receiving account QR updated (${account.name})`
+          : `Payment receiving account updated (${account.name})`,
+      });
+    }
+
     res.status(200).json({
       success: true,
       data: {
@@ -210,8 +322,9 @@ export async function updatePaymentAccount(req: Request, res: Response, next: Ne
 
 export async function deactivatePaymentAccount(req: Request, res: Response, next: NextFunction) {
   try {
+    const id = assertValidObjectId(req.params.id, 'paymentAccountId');
     const account = await PaymentAccount.findOne({
-      _id: req.params.id,
+      _id: id,
       businessId: req.businessId,
     });
 
@@ -222,6 +335,18 @@ export async function deactivatePaymentAccount(req: Request, res: Response, next
     account.active = false;
     account.deletedAt = new Date();
     await account.save();
+
+    if (req.user?._id) {
+      await recordAuditLogSafely({
+        businessId: String(req.businessId),
+        actorId: String(req.user._id),
+        action: 'PAYMENT_ACCOUNT_DEACTIVATED',
+        entity: 'BUSINESS',
+        entityId: account._id,
+        previousState: { active: true },
+        newState: { active: false },
+      });
+    }
 
     res.status(200).json({
       success: true,
@@ -236,8 +361,9 @@ export async function deactivatePaymentAccount(req: Request, res: Response, next
 
 export async function activatePaymentAccount(req: Request, res: Response, next: NextFunction) {
   try {
+    const id = assertValidObjectId(req.params.id, 'paymentAccountId');
     const account = await PaymentAccount.findOne({
-      _id: req.params.id,
+      _id: id,
       businessId: req.businessId,
     });
 
@@ -248,6 +374,18 @@ export async function activatePaymentAccount(req: Request, res: Response, next: 
     account.active = true;
     account.deletedAt = null;
     await account.save();
+
+    if (req.user?._id) {
+      await recordAuditLogSafely({
+        businessId: String(req.businessId),
+        actorId: String(req.user._id),
+        action: 'PAYMENT_ACCOUNT_ACTIVATED',
+        entity: 'BUSINESS',
+        entityId: account._id,
+        previousState: { active: false },
+        newState: { active: true },
+      });
+    }
 
     res.status(200).json({
       success: true,

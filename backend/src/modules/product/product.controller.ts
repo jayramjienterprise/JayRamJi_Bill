@@ -3,6 +3,12 @@ import mongoose from 'mongoose';
 import { z } from 'zod';
 import { Product } from '../../database/models/Product';
 import { AppError } from '../../middleware/errorHandler';
+import {
+  buildLiteralSearchRegex,
+  parseBooleanQueryParam,
+  parsePaginationParams,
+  parseStringQueryParam,
+} from '../../utils/querySecurity';
 
 // Zod validation schemas
 export const createProductSchema = z.object({
@@ -13,13 +19,14 @@ export const createProductSchema = z.object({
   barcode: z.string().trim().nullable().optional(),
   hsnCode: z.string().trim().nullable().optional(),
   uom: z.string().min(1, 'Unit of measurement (UOM) is required'),
-  defaultPriceMinor: z.coerce.number().min(0, 'Default price cannot be negative'),
-  lastPurchasePriceMinor: z.coerce.number().min(0).nullable().optional(),
-  stockQuantity: z.coerce.number().min(0).optional().default(0),
+  defaultPriceMinor: z.coerce.number().int('Default price must be integer paise').min(0, 'Default price cannot be negative').max(1_000_000_000_00),
+  lastPurchasePriceMinor: z.coerce.number().min(0).max(1_000_000_000_00).nullable().optional(),
+  stockQuantity: z.coerce.number().min(0).max(1_000_000).optional().default(0),
   currency: z.enum(['INR']).default('INR'),
-  defaultTaxRateBps: z.coerce.number().min(0, 'Tax rate cannot be negative').default(0),
+  defaultTaxRateBps: z.coerce.number().min(0, 'Tax rate cannot be negative').max(10000).default(0),
 });
 
+// Direct stockQuantity overwrite via catalog edit is disallowed; inventory changes flow through Purchase/AMC receipts.
 export const updateProductSchema = z.object({
   type: z.enum(['SERVICE', 'PRODUCT']).optional(),
   name: z.string().min(1, 'Product/service name cannot be empty').optional(),
@@ -28,11 +35,10 @@ export const updateProductSchema = z.object({
   barcode: z.string().trim().nullable().optional(),
   hsnCode: z.string().trim().nullable().optional(),
   uom: z.string().min(1, 'UOM cannot be empty').optional(),
-  defaultPriceMinor: z.coerce.number().min(0, 'Default price cannot be negative').optional(),
-  lastPurchasePriceMinor: z.coerce.number().min(0).nullable().optional(),
-  stockQuantity: z.coerce.number().min(0).optional(),
+  defaultPriceMinor: z.coerce.number().int('Default price must be integer paise').min(0, 'Default price cannot be negative').max(1_000_000_000_00).optional(),
+  lastPurchasePriceMinor: z.coerce.number().min(0).max(1_000_000_000_00).nullable().optional(),
   currency: z.enum(['INR']).optional(),
-  defaultTaxRateBps: z.coerce.number().min(0, 'Tax rate cannot be negative').optional(),
+  defaultTaxRateBps: z.coerce.number().min(0, 'Tax rate cannot be negative').max(10000).optional(),
 });
 
 /**
@@ -41,6 +47,15 @@ export const updateProductSchema = z.object({
 export async function createProduct(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const validated = createProductSchema.parse(req.body);
+    if ((validated.stockQuantity || 0) > 0 && req.membership?.role === 'STAFF') {
+      return next(
+        new AppError(
+          'Staff cannot initialize non-zero stock quantities directly; receive stock through purchases.',
+          403,
+          'FORBIDDEN'
+        )
+      );
+    }
 
     // Duplicate prevention: check SKU
     if (validated.sku) {
@@ -123,36 +138,31 @@ export async function createProduct(req: Request, res: Response, next: NextFunct
  */
 export async function listProducts(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string) || 1);
-    let limit = Math.max(1, parseInt(req.query.limit as string) || 20);
-    limit = Math.min(limit, 100);
+    const { page, limit, skip } = parsePaginationParams(req.query as Record<string, unknown>, {
+      defaultLimit: 20,
+      maxLimit: 100,
+    });
 
-    const search = (req.query.search as string) || '';
-    const type = req.query.type as string;
-    const activeQuery = req.query.active;
+    const searchRegex = buildLiteralSearchRegex(req.query.search);
+    const type = parseStringQueryParam(req.query.type, 'type', ['SERVICE', 'PRODUCT'], { upperCase: true });
+    const activeFlag = parseBooleanQueryParam(req.query.active, 'active');
 
     const filter: any = { businessId: req.businessId };
-
-    if (activeQuery !== undefined) {
-      filter.active = activeQuery === 'true';
-    } else {
-      filter.active = true; // default to active only
-    }
+    filter.active = activeFlag !== undefined ? activeFlag : true;
 
     if (type) {
       filter.type = type;
     }
 
-    if (search) {
+    if (searchRegex) {
       filter.$or = [
-        { name: { $regex: search, $options: 'i' } },
-        { description: { $regex: search, $options: 'i' } },
+        { name: searchRegex },
+        { description: searchRegex },
       ];
     }
 
     const total = await Product.countDocuments(filter);
     const pages = Math.ceil(total / limit) || 1;
-    const skip = (page - 1) * limit;
 
     const products = await Product.find(filter)
       .sort({ name: 1 })
@@ -216,6 +226,16 @@ export async function updateProduct(req: Request, res: Response, next: NextFunct
 
     if (!productId || !mongoose.isValidObjectId(productId)) {
       return next(new AppError('Invalid or missing product ID parameter', 400, 'INVALID_ID'));
+    }
+
+    if (req.body?.stockQuantity !== undefined) {
+      return next(
+        new AppError(
+          'stockQuantity cannot be modified via product catalog update; use receiving or inventory workflows.',
+          400,
+          'PROTECTED_STOCK_FIELD'
+        )
+      );
     }
 
     const validated = updateProductSchema.parse(req.body);
