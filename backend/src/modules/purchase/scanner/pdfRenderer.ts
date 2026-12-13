@@ -23,7 +23,7 @@ export async function inspectPdfPageCount(
 ): Promise<number> {
   try {
     const doc = await PDFDocument.load(pdfBuffer, {
-      ignoreEncryption: true,
+      ignoreEncryption: false,
       parseSpeed: 1, // FAST
     });
 

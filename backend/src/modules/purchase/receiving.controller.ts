@@ -7,6 +7,8 @@ import { Product } from '../../database/models/Product';
 import { InventoryTransaction } from '../../database/models/InventoryTransaction';
 import { InvoiceSequence } from '../../database/models/InvoiceSequence';
 import { AppError } from '../../middleware/errorHandler';
+import { recordAuditLogSafely } from '../../utils/audit-logger';
+import { assertValidObjectId } from '../../utils/querySecurity';
 
 const receiveItemsSchema = z.object({
   items: z
@@ -320,7 +322,7 @@ export async function receivePurchaseProducts(req: Request, res: Response, next:
       return next(new AppError('Business context required', 400, 'BUSINESS_REQUIRED'));
     }
 
-    const { purchaseId } = req.params;
+    const purchaseId = assertValidObjectId(req.params.purchaseId, 'purchaseId');
     const userId = (req as any).user?.id || (req as any).user?._id;
     const validated = receiveItemsSchema.parse(req.body);
 
@@ -343,6 +345,23 @@ export async function receivePurchaseProducts(req: Request, res: Response, next:
       idempotencyKey,
     });
 
+    if (userId && receipt?._id) {
+      await recordAuditLogSafely({
+        businessId: String(businessId),
+        actorId: String(userId),
+        action: 'PURCHASE_RECEIVED',
+        entity: 'INVENTORY',
+        entityId: receipt._id,
+        eventKey: `PURCHASE_RECEIVED:${receipt._id.toString()}`,
+        previousState: null,
+        newState: {
+          purchaseId: purchase._id,
+          receiptNumber: receipt.receiptNumber,
+          receivingStatus: purchase.receivingStatus,
+        },
+      });
+    }
+
     res.status(201).json({
       success: true,
       data: {
@@ -361,7 +380,7 @@ export async function receivePurchaseProducts(req: Request, res: Response, next:
 export async function listPurchaseReceipts(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { purchaseId } = req.params;
+    const purchaseId = assertValidObjectId(req.params.purchaseId, 'purchaseId');
 
     const receipts = await PurchaseReceipt.find({ purchaseId, businessId })
       .populate('receivedBy', 'name email')

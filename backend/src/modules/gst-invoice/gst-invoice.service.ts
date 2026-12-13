@@ -4,14 +4,19 @@ import fsPromises from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { ClientSession, Types } from 'mongoose';
-import { v2 as cloudinary } from 'cloudinary';
 import { env } from '../../config/env';
 import { Asset } from '../../database/models/Asset';
 import { AuditLog } from '../../database/models/AuditLog';
 import { Business, IBusiness } from '../../database/models/Business';
 import { Customer, ICustomer } from '../../database/models/Customer';
 import { IInvoice, Invoice, SupplyType } from '../../database/models/Invoice';
+import { IUploadSession, UploadSession } from '../../database/models/UploadSession';
 import { recordAuditLogSafely } from '../../utils/audit-logger';
+import {
+  markUploadSessionAttached,
+  validateAndProcessUpload,
+  verifyAuthorizedProofAttachment,
+} from '../../services/fileSecurity';
 import { executeWithOptionalTransaction } from '../../utils/mongo-transaction';
 
 type DocumentHistoryEntry = NonNullable<NonNullable<IInvoice['document']>['history']>[number];
@@ -20,6 +25,11 @@ import { Payment } from '../../database/models/Payment';
 import { PaymentAccount } from '../../database/models/PaymentAccount';
 import { Product } from '../../database/models/Product';
 import { AppError } from '../../middleware/errorHandler';
+import {
+  acquireDistributedRenderLock,
+  releaseDistributedRenderLock,
+  verifyDistributedRenderLockOwnership,
+} from '../../services/pdfDistributedLock';
 
 function normalizeCustomGstInvoiceNumber(raw: string): string {
   const normalized = String(raw || '')
@@ -45,7 +55,11 @@ function normalizeCustomGstInvoiceNumber(raw: string): string {
   }
   return normalized;
 }
-import { isCloudinaryConfigured } from '../../services/cloudinary';
+import {
+  fetchAuthorizedCloudinaryBuffer,
+  isCloudinaryConfigured,
+  uploadBufferToCloudinary,
+} from '../../services/cloudinary';
 import { DocumentGenerationService } from '../../services/DocumentGenerationService';
 import {
   CalculatedGstInvoiceItem,
@@ -150,41 +164,42 @@ export function validateProofFileMagicAndSize(file: Express.Multer.File): string
     throw new AppError('File size exceeds 10MB limit', 400, 'BAD_REQUEST');
   }
 
-  // Always block executable/HTML payloads disguised as images
-  const headAscii = file.buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+  // Always block executable/HTML/SVG payloads disguised as images or PDFs
+  const headAscii = file.buffer.subarray(0, 256).toString('utf8').trimStart().toLowerCase();
   if (
-    (file.buffer.length >= 2 && file.buffer[0] === 0x4d && file.buffer[1] === 0x5a) || // PE/EXE MZ header
+    (file.buffer.length >= 2 && file.buffer[0] === 0x4d && file.buffer[1] === 0x5a) ||
+    headAscii.startsWith('<svg') ||
+    headAscii.includes('<svg') ||
     headAscii.startsWith('<html') ||
     headAscii.startsWith('<!doctype') ||
     headAscii.startsWith('<script') ||
+    headAscii.startsWith('<?php') ||
     headAscii.startsWith('#!')
   ) {
     throw new AppError('Executable or script payloads are not permitted as payment proof', 400, 'BAD_REQUEST');
   }
 
-  if (process.env.NODE_ENV !== 'test') {
-    const b = file.buffer;
-    const isPng = b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
-    const isJpg = b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
-    const isWebp =
-      b.length >= 12 &&
-      b.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      b.subarray(8, 12).toString('ascii') === 'WEBP';
-    const isPdf = b.length >= 5 && b.subarray(0, 5).toString('ascii') === '%PDF-';
+  const b = file.buffer;
+  const isPng = b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+  const isJpg = b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+  const isWebp =
+    b.length >= 12 &&
+    b.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    b.subarray(8, 12).toString('ascii') === 'WEBP';
+  const isPdf = b.length >= 5 && b.subarray(0, 5).toString('ascii') === '%PDF-';
 
-    const matchesMime =
-      (file.mimetype === 'image/png' && isPng) ||
-      ((file.mimetype === 'image/jpeg' || file.mimetype === 'image/jpg') && isJpg) ||
-      (file.mimetype === 'image/webp' && isWebp) ||
-      (file.mimetype === 'application/pdf' && isPdf);
+  const matchesMime =
+    (file.mimetype === 'image/png' && isPng) ||
+    ((file.mimetype === 'image/jpeg' || file.mimetype === 'image/jpg') && isJpg) ||
+    (file.mimetype === 'image/webp' && isWebp) ||
+    (file.mimetype === 'application/pdf' && isPdf);
 
-    if (!matchesMime) {
-      throw new AppError(
-        'Uploaded file content does not match a valid PNG, JPEG, WEBP, or PDF signature',
-        400,
-        'INVALID_FILE_SIGNATURE'
-      );
-    }
+  if (!matchesMime) {
+    throw new AppError(
+      'Uploaded file content does not match a valid PNG, JPEG, WEBP, or PDF signature',
+      400,
+      'INVALID_FILE_SIGNATURE'
+    );
   }
 
   return fileExt;
@@ -296,33 +311,29 @@ async function readVerifiedLocalGstCache(
 
 async function fetchRealRemoteDocumentBuffer(
   secureUrl: string,
-  expectedChecksum?: string | null
+  expectedChecksum?: string | null,
+  storageKey?: string | null
 ): Promise<Buffer | null> {
   if (!secureUrl || secureUrl.includes('/mock-cloud/')) {
     return null;
   }
   try {
-    const parsed = new URL(secureUrl);
-    if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'res.cloudinary.com') {
+    const authRes = await fetchAuthorizedCloudinaryBuffer(secureUrl, {
+      publicId: storageKey || null,
+      resourceType: 'raw',
+      timeoutMs: 10000,
+      maxBytes: 25 * 1024 * 1024,
+    });
+    if (!authRes) return null;
+    const buf = authRes.buffer;
+    if (buf.length < 16 || !buf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
       return null;
     }
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10000);
-    try {
-      const response = await fetch(secureUrl, { signal: controller.signal });
-      if (!response.ok) return null;
-      const buf = Buffer.from(await response.arrayBuffer());
-      if (buf.length < 16 || !buf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
-        return null;
-      }
-      if (expectedChecksum) {
-        const digest = crypto.createHash('sha256').update(buf).digest('hex');
-        if (digest !== expectedChecksum) return null;
-      }
-      return buf;
-    } finally {
-      clearTimeout(timeout);
+    if (expectedChecksum) {
+      const digest = crypto.createHash('sha256').update(buf).digest('hex');
+      if (digest !== expectedChecksum) return null;
     }
+    return buf;
   } catch {
     return null;
   }
@@ -977,16 +988,18 @@ interface ResolvedInitialPaymentPlan {
   paidAt: Date;
   notes: string | null;
   proof: Record<string, any> | null;
+  uploadSession?: IUploadSession | null;
 }
 
 async function resolveInitialPaymentPlan(params: {
   businessId: string;
+  invoiceId?: string | null;
   paymentStatus?: 'UNPAID' | 'PAID' | 'PARTIAL';
   paymentInput?: GstDraftPaymentInput | null;
   grandTotalMinor: number;
   validateAccount: boolean;
 }): Promise<ResolvedInitialPaymentPlan> {
-  const { businessId, paymentStatus, paymentInput, grandTotalMinor, validateAccount } = params;
+  const { businessId, invoiceId, paymentStatus, paymentInput, grandTotalMinor, validateAccount } = params;
 
   const isPaid = paymentStatus === 'PAID';
   const isPartial = paymentStatus === 'PARTIAL';
@@ -1044,16 +1057,23 @@ async function resolveInitialPaymentPlan(params: {
     paymentAccountSnapshot = resolved.paymentAccountSnapshot;
   }
 
-  const proof =
-    paymentInput?.proof && paymentInput.proof.secureUrl
-      ? {
-          publicId: paymentInput.proof.publicId || null,
-          secureUrl: paymentInput.proof.secureUrl,
-          format: paymentInput.proof.format || null,
-          fileType: paymentInput.proof.fileType || null,
-          uploadedAt: paymentInput.proof.uploadedAt ? new Date(paymentInput.proof.uploadedAt) : new Date(),
-        }
-      : null;
+  let proof: Record<string, any> | null = null;
+  let uploadSession: IUploadSession | null = null;
+  if (paymentInput?.proof && paymentInput.proof.secureUrl) {
+    const verifiedProof = await verifyAuthorizedProofAttachment({
+      businessId,
+      invoiceId: invoiceId || null,
+      proof: paymentInput.proof,
+    });
+    uploadSession = verifiedProof.uploadSession;
+    proof = {
+      publicId: verifiedProof.publicId,
+      secureUrl: verifiedProof.safeSecureUrl,
+      format: paymentInput.proof.format || null,
+      fileType: paymentInput.proof.fileType || null,
+      uploadedAt: paymentInput.proof.uploadedAt ? new Date(paymentInput.proof.uploadedAt) : new Date(),
+    };
+  }
 
   return {
     hasInitialPayment: true,
@@ -1065,6 +1085,7 @@ async function resolveInitialPaymentPlan(params: {
     paidAt: paymentInput?.paidAt ? new Date(paymentInput.paidAt) : new Date(),
     notes: paymentInput?.notes ? String(paymentInput.notes).trim() : null,
     proof,
+    uploadSession,
   };
 }
 
@@ -1282,17 +1303,7 @@ async function createRevisionIdempotently(
   }
 }
 
-function uploadPaymentProofBuffer(buffer: Buffer, options: Record<string, any>): Promise<any> {
-  return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream(options, (error, result) => {
-      if (error) return reject(error);
-      if (!result) return reject(new Error('Cloudinary returned empty result'));
-      resolve(result);
-    });
-    stream.write(buffer);
-    stream.end();
-  });
-}
+// Helper wrapper removed — centralized uploadBufferToCloudinary handles authenticated delivery across all modules.
 
 async function findConflictingGstInvoiceNumber(
   businessId: string,
@@ -2712,6 +2723,7 @@ export class GstInvoiceService {
 
       const paymentPlan = await resolveInitialPaymentPlan({
         businessId,
+        invoiceId: lockedDraft._id.toString(),
         paymentStatus: requestedPaymentStatus,
         paymentInput: requestedPaymentInput,
         grandTotalMinor: calcResult.totals.grandTotalMinor,
@@ -2858,6 +2870,12 @@ export class GstInvoiceService {
               );
               createdOrRecoveredPayment = createdDocs[0];
               newlyCreatedPaymentInThisCall = true;
+              if (paymentPlan.uploadSession) {
+                await markUploadSessionAttached(paymentPlan.uploadSession, {
+                  invoiceId: lockedDraft._id,
+                  paymentId: createdOrRecoveredPayment._id,
+                });
+              }
             } catch (payErr: any) {
               if (payErr.code === 11000) {
                 const retryFind = Payment.findOne({
@@ -3309,16 +3327,23 @@ export class GstInvoiceService {
               }
             : null;
 
-        const structuredProof =
-          body.proof && body.proof.secureUrl
-            ? {
-                publicId: body.proof.publicId || null,
-                secureUrl: body.proof.secureUrl,
-                format: body.proof.format || null,
-                fileType: body.proof.fileType || null,
-                uploadedAt: body.proof.uploadedAt ? new Date(body.proof.uploadedAt) : new Date(),
-              }
-            : null;
+        let structuredProof: Record<string, any> | null = null;
+        let verifiedProofSession: IUploadSession | null = null;
+        if (body.proof && body.proof.secureUrl) {
+          const verifiedProof = await verifyAuthorizedProofAttachment({
+            businessId,
+            invoiceId: invoice._id.toString(),
+            proof: body.proof,
+          });
+          verifiedProofSession = verifiedProof.uploadSession;
+          structuredProof = {
+            publicId: verifiedProof.publicId,
+            secureUrl: verifiedProof.safeSecureUrl,
+            format: body.proof.format || null,
+            fileType: body.proof.fileType || null,
+            uploadedAt: body.proof.uploadedAt ? new Date(body.proof.uploadedAt) : new Date(),
+          };
+        }
 
         // Re-verify active fence immediately prior to payment insertion on standalone mode
         if (!session) {
@@ -3347,6 +3372,12 @@ export class GstInvoiceService {
           session ? { session } : undefined
         );
         const payment = createdPayments[0];
+        if (verifiedProofSession) {
+          await markUploadSessionAttached(verifiedProofSession, {
+            invoiceId: invoice._id,
+            paymentId: payment._id,
+          });
+        }
 
         let paymentSummary;
         try {
@@ -3475,14 +3506,16 @@ export class GstInvoiceService {
       throw new AppError('Cannot attach payment proof to a draft GST invoice', 400, 'BAD_REQUEST');
     }
 
-    const rawUrl = String(proofInput?.secureUrl || '').trim();
-    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
-      throw new AppError('A valid persisted payment proof HTTPS URL is required', 400, 'BAD_REQUEST');
-    }
+    const verifiedProof = await verifyAuthorizedProofAttachment({
+      businessId,
+      invoiceId: invoice._id.toString(),
+      paymentId,
+      proof: proofInput,
+    });
 
     const structuredProof = {
-      publicId: proofInput.publicId ? String(proofInput.publicId).trim() : null,
-      secureUrl: rawUrl,
+      publicId: verifiedProof.publicId,
+      secureUrl: verifiedProof.safeSecureUrl,
       format: proofInput.format ? String(proofInput.format).trim() : null,
       fileType: proofInput.fileType ? String(proofInput.fileType).trim() : null,
       uploadedAt: proofInput.uploadedAt ? new Date(proofInput.uploadedAt) : new Date(),
@@ -3500,6 +3533,13 @@ export class GstInvoiceService {
         throw new AppError('Payment record not found', 404, 'NOT_FOUND');
       }
       throw new AppError('Payment proof can only be attached to confirmed payments', 400, 'BAD_REQUEST');
+    }
+
+    if (verifiedProof.uploadSession) {
+      await markUploadSessionAttached(verifiedProof.uploadSession, {
+        invoiceId: invoice._id,
+        paymentId: previousPayment._id,
+      });
     }
 
     const updatedPayment = await Payment.findOne({ _id: paymentId, invoiceId: invoice._id, businessId });
@@ -3525,36 +3565,39 @@ export class GstInvoiceService {
   public static async uploadPaymentProof(
     businessId: string,
     invoiceId: string,
-    file?: Express.Multer.File
+    file?: Express.Multer.File,
+    actorId?: Types.ObjectId | string
   ) {
     const invoice = await this.getGstInvoiceById(businessId, invoiceId);
     if (!file) {
       throw new AppError('No proof file provided', 400, 'BAD_REQUEST');
     }
 
-    const fileExt = validateProofFileMagicAndSize(file);
+    const validatedFile = await validateAndProcessUpload(file, {
+      purpose: 'PROOF',
+      maxSizeBytes: 10 * 1024 * 1024,
+      maxPdfPages: 25,
+    });
     let secureUrl = '';
     let publicId = '';
-    let format = fileExt;
+    let format = validatedFile.ext;
 
     const shouldUseTestMockCloud =
       process.env.NODE_ENV === 'test' && process.env.FORCE_REAL_CLOUDINARY !== 'true';
 
-    if (shouldUseTestMockCloud) {
-      publicId = `mock_proof_${businessId}_${invoice._id.toString()}_${Date.now()}`;
-      secureUrl = `https://res.cloudinary.com/mock-cloud/image/upload/v1/${publicId}.${fileExt}`;
-    } else if (isCloudinaryConfigured) {
+    if (shouldUseTestMockCloud || isCloudinaryConfigured) {
       try {
-        const resourceType = file.mimetype === 'application/pdf' ? 'raw' : 'image';
         const folderPath = `businesses/${businessId}/invoices/${invoice._id.toString()}/payments`;
-        const result = await uploadPaymentProofBuffer(file.buffer, {
+        const result = await uploadBufferToCloudinary(validatedFile.buffer, {
           folder: folderPath,
           public_id: `proof_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-          resource_type: resourceType,
+          resource_type: validatedFile.resourceType,
+          deliveryType: 'authenticated',
+          format: validatedFile.ext,
         });
         secureUrl = result.secure_url;
         publicId = result.public_id;
-        format = result.format || fileExt;
+        format = result.format || validatedFile.ext;
       } catch (uploadErr: any) {
         throw new AppError(
           `Failed to upload payment proof to cloud storage: ${uploadErr?.message || 'Unknown Cloudinary error'}`,
@@ -3570,14 +3613,42 @@ export class GstInvoiceService {
       );
     }
 
-    return {
-      proof: {
-        publicId,
-        secureUrl,
-        format,
-        fileType: file.mimetype,
-        uploadedAt: new Date(),
+    const proof = {
+      publicId,
+      secureUrl,
+      format,
+      fileType: validatedFile.mimeType,
+      originalFilename: validatedFile.sanitizedFilename,
+      sizeBytes: validatedFile.sizeBytes,
+      sha256: validatedFile.sha256,
+      deliveryType: 'authenticated' as const,
+      resourceType: validatedFile.resourceType,
+      uploadedAt: new Date(),
+    };
+
+    const proofSession = await UploadSession.create({
+      businessId,
+      invoiceId: invoice._id,
+      tokenHash: crypto.createHash('sha256').update(crypto.randomBytes(32).toString('hex')).digest('hex'),
+      metadata: {
+        invoiceNumber: invoice.invoiceNumber || null,
+        amountMinor: null,
+        method: null,
+        customerName: invoice.customerSnapshot?.name || null,
       },
+      status: 'COMPLETED',
+      uploadChannel: 'INVOICE_PROOF',
+      purpose: 'PAYMENT_PROOF',
+      deliveryType: 'authenticated',
+      proof,
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      createdBy: actorId ? new Types.ObjectId(String(actorId)) : invoice.createdBy,
+      completedAt: new Date(),
+    });
+
+    return {
+      sessionId: proofSession._id,
+      proof,
     };
   }
 
@@ -3628,7 +3699,7 @@ export class GstInvoiceService {
         }
 
         if (pdfDoc?.secureUrl) {
-          const remotePdf = await fetchRealRemoteDocumentBuffer(pdfDoc.secureUrl, pdfDoc.checksum);
+          const remotePdf = await fetchRealRemoteDocumentBuffer(pdfDoc.secureUrl, pdfDoc.checksum, pdfDoc.storageKey);
           if (remotePdf) {
             await writeLocalGstCache(
               businessId,
@@ -3657,7 +3728,75 @@ export class GstInvoiceService {
 
     const jobPromise = (async (): Promise<GeneratedGstDocumentArtifact> => {
       const attemptedAt = new Date();
+      const distLockKey = `gst:${businessId}:${invoice._id.toString()}:rev-${revisionNumber}:tpl-${GST_TEMPLATE_VERSION}`;
+      let distOwnerToken: string | null = null;
+
       if (!isDraft) {
+        let lockRes = await acquireDistributedRenderLock({
+          lockKey: distLockKey,
+          businessId,
+          entityId: invoice._id.toString(),
+          revisionNumber,
+        });
+
+        if (!lockRes.acquired) {
+          for (let attempt = 0; attempt < 20; attempt++) {
+            await new Promise((r) => setTimeout(r, 400));
+            const latest = await Invoice.findOne({
+              _id: invoice._id,
+              businessId,
+              invoiceType: 'GST',
+            }).select('revisionNumber document');
+            const latestPdf = latest?.document?.pdf;
+            if (
+              latest &&
+              (latest.revisionNumber || 1) === revisionNumber &&
+              latestPdf?.status === 'READY' &&
+              latestPdf?.revisionNumber === revisionNumber &&
+              latestPdf?.templateVersion === GST_TEMPLATE_VERSION &&
+              latestPdf?.secureUrl
+            ) {
+              const peerPdf = await fetchRealRemoteDocumentBuffer(
+                latestPdf.secureUrl,
+                latestPdf.checksum,
+                latestPdf.storageKey
+              );
+              if (peerPdf) {
+                await writeLocalGstCache(
+                  businessId,
+                  invoice._id.toString(),
+                  revisionNumber,
+                  GST_TEMPLATE_VERSION,
+                  peerPdf
+                );
+                return {
+                  pdfBuffer: peerPdf,
+                  filename,
+                  revisionNumber,
+                  templateVersion: GST_TEMPLATE_VERSION,
+                  checksum: latestPdf.checksum || crypto.createHash('sha256').update(peerPdf).digest('hex'),
+                  cached: true,
+                };
+              }
+            }
+            lockRes = await acquireDistributedRenderLock({
+              lockKey: distLockKey,
+              businessId,
+              entityId: invoice._id.toString(),
+              revisionNumber,
+            });
+            if (lockRes.acquired) break;
+          }
+          if (!lockRes.acquired) {
+            throw new AppError(
+              'PDF generation is currently in progress on another worker. Please retry shortly.',
+              503,
+              'PDF_RENDERER_BUSY'
+            );
+          }
+        }
+        distOwnerToken = lockRes.ownerToken;
+
         await Invoice.updateOne(
           {
             _id: invoice._id,
@@ -3709,6 +3848,18 @@ export class GstInvoiceService {
             'Document generator returned incomplete GST artifacts',
             500,
             'GST_PDF_GENERATION_FAILED'
+          );
+        }
+
+        const stillOwnsLock = await verifyDistributedRenderLockOwnership(
+          distLockKey,
+          distOwnerToken
+        );
+        if (!stillOwnsLock) {
+          throw new AppError(
+            'Document generation lease expired before publication; stale worker output discarded.',
+            503,
+            'PDF_GENERATION_LEASE_EXPIRED'
           );
         }
 
@@ -3813,6 +3964,10 @@ export class GstInvoiceService {
           ).catch(() => {});
         }
         throw err;
+      } finally {
+        if (distOwnerToken) {
+          await releaseDistributedRenderLock(distLockKey, distOwnerToken);
+        }
       }
     })();
 
@@ -4040,6 +4195,26 @@ export class GstInvoiceService {
   public static async getPublicGstInvoiceData(token: string) {
     const invoice = await this.resolvePublicGstInvoiceByToken(token);
     const preview = this.buildGstPreviewDto(invoice);
+    const encodedToken = encodeURIComponent(token);
+
+    const tokenizeAsset = (asset: any, kind: 'logo' | 'stamp' | 'signature') => {
+      if (!asset?.secureUrl) return asset;
+      if (String(asset.secureUrl).includes('/authenticated/')) {
+        return {
+          ...asset,
+          cloudinaryPublicId: null,
+          secureUrl: `/api/public/invoices/${encodedToken}/asset/${kind}`,
+        };
+      }
+      return { ...asset, cloudinaryPublicId: null };
+    };
+
+    const sanitizedAssets = {
+      logo: tokenizeAsset(preview.assets?.logo, 'logo'),
+      stamp: tokenizeAsset(preview.assets?.stamp, 'stamp'),
+      signature: tokenizeAsset(preview.assets?.signature, 'signature'),
+    };
+    preview.assets = sanitizedAssets;
 
     return {
       invoice: {
@@ -4063,10 +4238,10 @@ export class GstInvoiceService {
         paymentTerms: preview.invoice.paymentTerms,
         termsAndConditions: preview.invoice.termsAndConditions,
         notes: preview.invoice.notes,
-        assets: preview.assets,
+        assets: sanitizedAssets,
         paymentSummary: preview.paymentSummary,
-        pdfUrl: `/api/public/invoices/${encodeURIComponent(token)}/pdf`,
-        snapshotUrl: `/api/public/invoices/${encodeURIComponent(token)}/png`,
+        pdfUrl: `/api/public/invoices/${encodedToken}/pdf`,
+        snapshotUrl: `/api/public/invoices/${encodedToken}/png`,
         currency: invoice.currency || 'INR',
         preview,
       },

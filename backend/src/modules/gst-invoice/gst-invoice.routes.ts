@@ -1,8 +1,9 @@
 import { Router } from 'express';
-import multer from 'multer';
 import { authenticate, requireBusiness, requireRole } from '../../middleware/auth';
 import { idempotency } from '../../middleware/idempotency';
 import { validateRequest } from '../../middleware/requestValidator';
+import { authenticatedUploadRateLimiter, privateDocumentRateLimiter } from '../../middleware/rateLimiter';
+import { createBoundedMulter } from '../../services/fileSecurity';
 import {
   attachGstPaymentProof,
   auditGstReconciliation,
@@ -46,9 +47,13 @@ import {
 } from './gst-invoice.validation';
 
 const router = Router();
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
+const upload = createBoundedMulter({
+  purpose: 'PROOF',
+  maxFileSizeBytes: 10 * 1024 * 1024,
+  maxFiles: 1,
+  maxFields: 10,
+  maxFieldSizeBytes: 32 * 1024,
+  maxParts: 15,
 });
 
 router.use(authenticate);
@@ -73,8 +78,8 @@ router.post('/:id/finalize', idempotency, validateRequest(finalizeGstInvoiceSche
 router.post('/:id/cancel', requireRole(['OWNER', 'ADMIN']), validateRequest(cancelGstInvoiceSchema), cancelGstInvoice);
 
 // Phase 6: PDF download, retry, and public share management
-router.get('/:id/download', validateRequest(downloadGstInvoiceSchema), downloadGstInvoiceFile);
-router.post('/:id/documents/pdf/retry', validateRequest(idParamSchema), retryGstPdfGeneration);
+router.get('/:id/download', privateDocumentRateLimiter, validateRequest(downloadGstInvoiceSchema), downloadGstInvoiceFile);
+router.post('/:id/documents/pdf/retry', privateDocumentRateLimiter, validateRequest(idParamSchema), retryGstPdfGeneration);
 router.post('/:id/share', idempotency, validateRequest(shareGstInvoiceSchema), enableGstShareLink);
 router.post('/:id/share/disable', requireRole(['OWNER', 'ADMIN']), validateRequest(idParamSchema), disableGstShareLink);
 router.delete('/:id/share', requireRole(['OWNER', 'ADMIN']), validateRequest(idParamSchema), disableGstShareLink);
@@ -82,7 +87,7 @@ router.delete('/:id/share', requireRole(['OWNER', 'ADMIN']), validateRequest(idP
 // Payment routes
 router.get('/:id/payments', validateRequest(idParamSchema), listGstPayments);
 router.post('/:id/payments', idempotency, validateRequest(recordGstPaymentSchema), recordGstPayment);
-router.post('/:id/payments/proof', validateRequest(idParamSchema), upload.single('file'), uploadGstPaymentProof);
+router.post('/:id/payments/proof', authenticatedUploadRateLimiter, validateRequest(idParamSchema), upload.single('file'), uploadGstPaymentProof);
 router.patch(
   '/:id/payments/:paymentId/proof',
   idempotency,

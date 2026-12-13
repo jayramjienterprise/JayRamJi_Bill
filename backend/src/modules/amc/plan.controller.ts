@@ -4,6 +4,13 @@ import { AmcPlan } from '../../database/models/AmcPlan';
 import { AmcContract } from '../../database/models/AmcContract';
 import { Product } from '../../database/models/Product';
 import { AppError } from '../../middleware/errorHandler';
+import {
+  assertValidObjectId,
+  buildLiteralSearchRegex,
+  parseBooleanQueryParam,
+  parsePaginationParams,
+  parseStringQueryParam,
+} from '../../utils/querySecurity';
 
 const partCoverageSchema = z.object({
   productId: z.string().min(1, 'Product ID is required'),
@@ -56,24 +63,33 @@ export async function listPlans(req: Request, res: Response, next: NextFunction)
   try {
     const businessId = req.businessId;
     const { planType, search, activeOnly } = req.query;
+    const pagination = parsePaginationParams(req.query as Record<string, unknown>, {
+      defaultLimit: 200,
+      maxLimit: 200,
+    });
 
     const query: any = { businessId, deletedAt: null };
 
-    if (activeOnly === 'true') {
+    const activeFlag = parseBooleanQueryParam(activeOnly, 'activeOnly');
+    if (activeFlag === true) {
       query.active = true;
     }
 
-    if (planType && (planType === 'COMPREHENSIVE' || planType === 'NON_COMPREHENSIVE')) {
-      query.planType = planType;
+    const parsedPlanType = parseStringQueryParam(planType, 'planType', ['ALL', 'COMPREHENSIVE', 'NON_COMPREHENSIVE']);
+    if (parsedPlanType && parsedPlanType !== 'ALL') {
+      query.planType = parsedPlanType;
     }
 
-    if (search && typeof search === 'string') {
-      query.name = new RegExp(search.trim(), 'i');
+    const searchRegex = buildLiteralSearchRegex(search);
+    if (searchRegex) {
+      query.name = searchRegex;
     }
 
     const plans = await AmcPlan.find(query)
       .populate('partCoverages.productId', 'name uom defaultPriceMinor type')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .skip(pagination.skip)
+      .limit(pagination.limit);
 
     res.status(200).json({
       success: true,
@@ -87,7 +103,7 @@ export async function listPlans(req: Request, res: Response, next: NextFunction)
 export async function getPlan(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { id } = req.params;
+    const id = assertValidObjectId(req.params.id, 'planId');
 
     const plan = await AmcPlan.findOne({ _id: id, businessId, active: true })
       .populate('partCoverages.productId', 'name uom defaultPriceMinor type');

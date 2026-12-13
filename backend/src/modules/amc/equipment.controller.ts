@@ -4,6 +4,12 @@ import { CustomerAcEquipment } from '../../database/models/CustomerAcEquipment';
 import { Customer } from '../../database/models/Customer';
 import { EquipmentAssignmentHistory } from '../../database/models/EquipmentAssignmentHistory';
 import { AppError } from '../../middleware/errorHandler';
+import {
+  assertValidObjectId,
+  buildLiteralSearchRegex,
+  parsePaginationParams,
+  parseStringQueryParam,
+} from '../../utils/querySecurity';
 
 const createEquipmentSchema = z.object({
   customerId: z.string().min(1, 'Customer ID is required'),
@@ -27,19 +33,30 @@ export async function listEquipment(req: Request, res: Response, next: NextFunct
   try {
     const businessId = req.businessId;
     const { customerId, status, search } = req.query;
+    const pagination = parsePaginationParams(req.query as Record<string, unknown>, {
+      defaultLimit: 200,
+      maxLimit: 200,
+    });
 
     const query: any = { businessId, active: true };
 
-    if (customerId) {
-      query.customerId = customerId;
+    if (customerId !== undefined && customerId !== '') {
+      query.customerId = assertValidObjectId(customerId, 'customerId');
     }
 
-    if (status && status !== 'ALL') {
-      query.status = status;
+    const parsedStatus = parseStringQueryParam(status, 'status', [
+      'ALL',
+      'OPERATIONAL',
+      'NEEDS_SERVICE',
+      'UNDER_REPAIR',
+      'DECOMMISSIONED',
+    ]);
+    if (parsedStatus && parsedStatus !== 'ALL') {
+      query.status = parsedStatus;
     }
 
-    if (search && typeof search === 'string') {
-      const searchRegex = new RegExp(search.trim(), 'i');
+    const searchRegex = buildLiteralSearchRegex(search);
+    if (searchRegex) {
       query.$or = [
         { brand: searchRegex },
         { modelNumber: searchRegex },
@@ -51,7 +68,9 @@ export async function listEquipment(req: Request, res: Response, next: NextFunct
 
     const items = await CustomerAcEquipment.find(query)
       .populate('customerId', 'name contact address taxProfile')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .skip(pagination.skip)
+      .limit(pagination.limit);
 
     res.status(200).json({
       success: true,
@@ -65,7 +84,7 @@ export async function listEquipment(req: Request, res: Response, next: NextFunct
 export async function getEquipment(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { id } = req.params;
+    const id = assertValidObjectId(req.params.id, 'equipmentId');
 
     const equipment = await CustomerAcEquipment.findOne({ _id: id, businessId, active: true })
       .populate('customerId', 'name contact address taxProfile');

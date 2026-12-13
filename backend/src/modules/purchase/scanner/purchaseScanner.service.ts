@@ -236,14 +236,15 @@ export class PurchaseScannerService {
     // 3. Upload original document buffer to Cloudinary for permanent audit
     const tCloudinaryStart = Date.now();
     const resourceType = input.mimeType === 'application/pdf' ? 'raw' : 'image';
-    const uploadId = `draft_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    const uploadId = `draft_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
 
     let cloudinaryUpload: { public_id: string; secure_url: string };
     try {
       cloudinaryUpload = await cloudinaryService.uploadBufferToCloudinary(input.fileBuffer, {
-        folder: 'jayramji/purchase-drafts',
+        folder: `businesses/${bId.toString()}/purchase-drafts`,
         public_id: uploadId,
         resource_type: resourceType,
+        deliveryType: 'authenticated',
       });
     } catch (uploadError: any) {
       throw new AppError(

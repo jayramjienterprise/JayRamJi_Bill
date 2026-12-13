@@ -15,6 +15,13 @@ import { BusinessMember } from '../../database/models/BusinessMember';
 import { emailService } from '../../services/EmailService';
 import { env } from '../../config/env';
 import { AppError } from '../../middleware/errorHandler';
+import { recordAuditLogSafely } from '../../utils/audit-logger';
+import {
+  assertValidObjectId,
+  buildLiteralSearchRegex,
+  parsePaginationParams,
+  parseStringQueryParam,
+} from '../../utils/querySecurity';
 
 const checklistSchema = z.object({
   filterCleaned: z.boolean().default(false),
@@ -155,17 +162,49 @@ export async function listVisits(req: Request, res: Response, next: NextFunction
   try {
     const businessId = req.businessId;
     const { contractId, acEquipmentId, technicianId, status, serviceType, search } = req.query;
+    const pagination = parsePaginationParams(req.query as Record<string, unknown>, {
+      defaultLimit: 200,
+      maxLimit: 200,
+    });
 
     const query: any = { businessId, active: true };
 
-    if (contractId) query.contractId = contractId;
-    if (acEquipmentId) query.acEquipmentId = acEquipmentId;
-    if (technicianId) query.technicianId = technicianId;
-    if (status && status !== 'ALL') query.status = status;
-    if (serviceType && serviceType !== 'ALL') query.serviceType = serviceType;
+    if (contractId !== undefined && contractId !== '') {
+      query.contractId = assertValidObjectId(contractId, 'contractId');
+    }
+    if (acEquipmentId !== undefined && acEquipmentId !== '') {
+      query.acEquipmentId = assertValidObjectId(acEquipmentId, 'acEquipmentId');
+    }
+    if (technicianId !== undefined && technicianId !== '') {
+      query.technicianId = assertValidObjectId(technicianId, 'technicianId');
+    }
+    const parsedStatus = parseStringQueryParam(status, 'status', [
+      'ALL',
+      'SCHEDULED',
+      'ASSIGNED',
+      'IN_PROGRESS',
+      'COMPLETED',
+      'CANCELLED',
+      'RESCHEDULED',
+    ]);
+    if (parsedStatus && parsedStatus !== 'ALL') {
+      query.status = parsedStatus;
+    }
+    const parsedServiceType = parseStringQueryParam(serviceType, 'serviceType', [
+      'ALL',
+      'DRY_SERVICE',
+      'WATER_SERVICE',
+      'PREVENTIVE_HEALTH_CHECK',
+      'BREAKDOWN_REPAIR',
+      'GAS_CHARGING',
+      'INSTALLATION_DISMANTLING',
+    ]);
+    if (parsedServiceType && parsedServiceType !== 'ALL') {
+      query.serviceType = parsedServiceType;
+    }
 
-    if (search && typeof search === 'string') {
-      const searchRegex = new RegExp(search.trim(), 'i');
+    const searchRegex = buildLiteralSearchRegex(search);
+    if (searchRegex) {
       query.$or = [{ visitNumber: searchRegex }, { workPerformed: searchRegex }, { technicianNotes: searchRegex }];
     }
 
@@ -177,7 +216,9 @@ export async function listVisits(req: Request, res: Response, next: NextFunction
         populate: { path: 'customerId', select: 'name companyName phone contact' },
       })
       .populate('sparesUsed.productId', 'name uom defaultPriceMinor')
-      .sort({ scheduledDate: 1 });
+      .sort({ scheduledDate: 1 })
+      .skip(pagination.skip)
+      .limit(pagination.limit);
 
     const hydratedVisits = await hydrateVisitTechnicians(businessId, visits);
 
@@ -193,7 +234,7 @@ export async function listVisits(req: Request, res: Response, next: NextFunction
 export async function getVisit(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { id } = req.params;
+    const id = assertValidObjectId(req.params.id, 'visitId');
 
     const visit = await AmcServiceVisit.findOne({ _id: id, businessId, active: true })
       .populate('acEquipmentId')
@@ -938,6 +979,18 @@ export async function createTechnician(req: Request, res: Response, next: NextFu
       inviteStatus: 'NONE',
     });
 
+    if ((req as any).user?._id) {
+      await recordAuditLogSafely({
+        businessId: String(businessId),
+        actorId: String((req as any).user._id),
+        action: 'AMC_TECHNICIAN_CREATED',
+        entity: 'AMC',
+        entityId: technician._id,
+        previousState: null,
+        newState: { name: technician.name, active: true },
+      });
+    }
+
     res.status(201).json({
       success: true,
       data: {
@@ -989,6 +1042,18 @@ export async function updateTechnician(req: Request, res: Response, next: NextFu
       }
       if (active !== undefined) techProfile.active = Boolean(active);
       await techProfile.save();
+
+      if ((req as any).user?._id) {
+        await recordAuditLogSafely({
+          businessId: String(businessId),
+          actorId: String((req as any).user._id),
+          action: 'AMC_TECHNICIAN_UPDATED',
+          entity: 'AMC',
+          entityId: techProfile._id,
+          previousState: null,
+          newState: { name: techProfile.name, active: techProfile.active },
+        });
+      }
 
       res.status(200).json({
         success: true,
@@ -1108,6 +1173,18 @@ export async function deleteTechnician(req: Request, res: Response, next: NextFu
     } else if (member) {
       member.status = 'SUSPENDED';
       await member.save();
+    }
+
+    if ((req as any).user?._id) {
+      await recordAuditLogSafely({
+        businessId: String(businessId),
+        actorId: String((req as any).user._id),
+        action: 'AMC_TECHNICIAN_REMOVED',
+        entity: 'AMC',
+        entityId: techProfile?._id || id,
+        previousState: { active: true },
+        newState: { active: false },
+      });
     }
 
     res.status(200).json({

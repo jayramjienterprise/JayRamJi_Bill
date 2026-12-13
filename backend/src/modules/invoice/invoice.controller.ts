@@ -15,8 +15,23 @@ import { AuditLog } from '../../database/models/AuditLog';
 import { InvoiceRevision } from '../../database/models/InvoiceRevision';
 import { InvoiceCalculationService } from '../../services/InvoiceCalculationService';
 import { DocumentGenerationService } from '../../services/DocumentGenerationService';
-import { cloudinary, isCloudinaryConfigured } from '../../services/cloudinary';
+import { isCloudinaryConfigured, uploadBufferToCloudinary } from '../../services/cloudinary';
+import { fetchTrustedDocumentBuffer, sanitizeDownloadFilename } from '../../services/PdfSecurityHelper';
+import {
+  markUploadSessionAttached,
+  validateAndProcessUpload,
+  verifyAuthorizedProofAttachment,
+} from '../../services/fileSecurity';
+import { UploadSession } from '../../database/models/UploadSession';
 import { AppError } from '../../middleware/errorHandler';
+import {
+  assertValidObjectId,
+  buildLiteralSearchRegex,
+  parseDateQueryParam,
+  parsePaginationParams,
+  parseSortParams,
+  parseStringQueryParam,
+} from '../../utils/querySecurity';
 
 const NORMAL_INVOICE_FILTER = { invoiceType: { $ne: 'GST' } };
 
@@ -86,7 +101,7 @@ const CreateInvoiceSchema = z.object({
 });
 
 const UpdateInvoiceSchema = CreateInvoiceSchema.partial().extend({
-  customerSnapshot: z.record(z.any()).optional(),
+  customerSnapshot: z.record(z.string(), z.any()).optional(),
   customer: z.any().optional(),
   revisionReason: z.string().optional(),
 });
@@ -279,7 +294,7 @@ export async function createInvoiceDraft(req: Request, res: Response, next: Next
 
     const bodyResult = CreateInvoiceSchema.safeParse(req.body);
     if (!bodyResult.success) {
-      return next(new AppError(bodyResult.error.errors[0].message, 400, 'VALIDATION_ERROR'));
+      return next(new AppError(bodyResult.error.issues[0].message, 400, 'VALIDATION_ERROR'));
     }
 
     const {
@@ -419,8 +434,9 @@ export async function createInvoiceDraft(req: Request, res: Response, next: Next
 
 export async function getInvoice(req: Request, res: Response, next: NextFunction) {
   try {
+    const invoiceId = assertValidObjectId(req.params.id, 'invoiceId');
     const invoice = await Invoice.findOne({
-      _id: req.params.id,
+      _id: invoiceId,
       businessId: req.businessId,
     });
 
@@ -441,8 +457,9 @@ export async function getInvoice(req: Request, res: Response, next: NextFunction
 
 export async function updateInvoice(req: Request, res: Response, next: NextFunction) {
   try {
+    const invoiceId = assertValidObjectId(req.params.id, 'invoiceId');
     const invoice = await Invoice.findOne({
-      _id: req.params.id,
+      _id: invoiceId,
       businessId: req.businessId,
     });
 
@@ -464,7 +481,7 @@ export async function updateInvoice(req: Request, res: Response, next: NextFunct
 
     const bodyResult = UpdateInvoiceSchema.safeParse(req.body);
     if (!bodyResult.success) {
-      return next(new AppError(bodyResult.error.errors[0].message, 400, 'VALIDATION_ERROR'));
+      return next(new AppError(bodyResult.error.issues[0].message, 400, 'VALIDATION_ERROR'));
     }
 
     const updates = bodyResult.data;
@@ -875,35 +892,39 @@ export async function deleteInvoiceDraft(req: Request, res: Response, next: Next
 
 export async function listInvoices(req: Request, res: Response, next: NextFunction) {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string) || 1);
-    let limit = parseInt(req.query.limit as string) || 20;
-    limit = Math.min(100, Math.max(1, limit));
-    const skip = (page - 1) * limit;
+    const { page, limit, skip } = parsePaginationParams(req.query as Record<string, unknown>, {
+      defaultLimit: 20,
+      maxLimit: 100,
+    });
 
     const filter: any = { businessId: req.businessId, ...NORMAL_INVOICE_FILTER };
 
-    if (req.query.status) {
-      filter.status = req.query.status;
+    const parsedStatus = parseStringQueryParam(req.query.status, 'status', ['DRAFT', 'FINALIZED', 'CANCELLED']);
+    if (parsedStatus) {
+      filter.status = parsedStatus;
     }
-    if (req.query.customerId) {
-      filter.customerId = req.query.customerId;
+    if (req.query.customerId !== undefined && req.query.customerId !== '') {
+      filter.customerId = assertValidObjectId(req.query.customerId, 'customerId');
     }
-    if (req.query.paymentStatus) {
-      filter['paymentSummary.status'] = req.query.paymentStatus;
+    const parsedPaymentStatus = parseStringQueryParam(req.query.paymentStatus, 'paymentStatus', [
+      'UNPAID',
+      'PARTIALLY_PAID',
+      'PAID',
+    ]);
+    if (parsedPaymentStatus) {
+      filter['paymentSummary.status'] = parsedPaymentStatus;
     }
 
-    if (req.query.from || req.query.to) {
+    const fromDate = parseDateQueryParam(req.query.from, 'from');
+    const toDate = parseDateQueryParam(req.query.to, 'to', true);
+    if (fromDate || toDate) {
       filter.invoiceDate = {};
-      if (req.query.from) {
-        filter.invoiceDate.$gte = new Date(req.query.from as string);
-      }
-      if (req.query.to) {
-        filter.invoiceDate.$lte = new Date(req.query.to as string + 'T23:59:59.999Z');
-      }
+      if (fromDate) filter.invoiceDate.$gte = fromDate;
+      if (toDate) filter.invoiceDate.$lte = toDate;
     }
 
-    if (req.query.search) {
-      const searchRegex = new RegExp(req.query.search as string, 'i');
+    const searchRegex = buildLiteralSearchRegex(req.query.search);
+    if (searchRegex) {
       const matchingCustomers = await Customer.find({
         businessId: req.businessId,
         name: searchRegex,
@@ -919,13 +940,18 @@ export async function listInvoices(req: Request, res: Response, next: NextFuncti
       ];
     }
 
-    const sortBy = (req.query.sortBy as string) || 'invoiceDate';
-    const sortOrder = (req.query.sortOrder as string) === 'asc' ? 1 : -1;
-    const sortCriteria: any = {};
-    sortCriteria[sortBy] = sortOrder;
-    if (sortBy !== 'createdAt') {
-      sortCriteria.createdAt = -1;
-    }
+    const sortCriteria = parseSortParams(
+      req.query as Record<string, unknown>,
+      {
+        invoiceDate: 'invoiceDate',
+        createdAt: 'createdAt',
+        invoiceNumber: 'invoiceNumber',
+        grandTotalMinor: 'totals.grandTotalMinor',
+        status: 'status',
+      },
+      'invoiceDate',
+      -1
+    );
 
     const total = await Invoice.countDocuments(filter);
     const invoices = await Invoice.find(filter)
@@ -998,7 +1024,7 @@ export async function calculatePreview(req: Request, res: Response, next: NextFu
 
     const bodyResult = CalculatePreviewSchema.safeParse(req.body);
     if (!bodyResult.success) {
-      return next(new AppError(bodyResult.error.errors[0].message, 400, 'VALIDATION_ERROR'));
+      return next(new AppError(bodyResult.error.issues[0].message, 400, 'VALIDATION_ERROR'));
     }
 
     const { items, taxMode, defaultTaxRateBps, discount } = bodyResult.data;
@@ -1614,10 +1640,17 @@ export async function finalizeInvoice(req: Request, res: Response, next: NextFun
         }
 
         let structuredProof: any = null;
+        let verifiedProofSession: any = null;
         if (paymentInput.proof && paymentInput.proof.secureUrl) {
+          const verifiedProof = await verifyAuthorizedProofAttachment({
+            businessId: String(req.businessId),
+            invoiceId: invoice._id.toString(),
+            proof: paymentInput.proof,
+          });
+          verifiedProofSession = verifiedProof.uploadSession;
           structuredProof = {
-            publicId: paymentInput.proof.publicId || null,
-            secureUrl: paymentInput.proof.secureUrl,
+            publicId: verifiedProof.publicId,
+            secureUrl: verifiedProof.safeSecureUrl,
             format: paymentInput.proof.format || null,
             fileType: paymentInput.proof.fileType || null,
             uploadedAt: paymentInput.proof.uploadedAt ? new Date(paymentInput.proof.uploadedAt) : new Date(),
@@ -1642,6 +1675,13 @@ export async function finalizeInvoice(req: Request, res: Response, next: NextFun
             status: 'CONFIRMED',
           }
         ], { session: session || undefined });
+
+        if (verifiedProofSession) {
+          await markUploadSessionAttached(verifiedProofSession, {
+            invoiceId: invoice._id,
+            paymentId: paymentRecord._id,
+          });
+        }
 
         initialPaymentRecord = paymentRecord;
 
@@ -2044,19 +2084,44 @@ export async function downloadInvoiceFile(req: Request, res: Response, next: Nex
       assets: assetData,
     };
 
-    const { pngBuffer, pdfBuffer } = await DocumentGenerationService.generateBuffers(renderData as any);
+    const targetExt = format === 'png' ? 'png' : 'pdf';
+    const downloadFilename = sanitizeDownloadFilename(
+      `bill-${invoice.invoiceNumber || 'draft'}.${targetExt}`,
+      `bill-invoice.${targetExt}`
+    );
 
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    let cachedBuffer: Buffer | null = null;
+    if (invoice.status !== 'DRAFT') {
+      const storedUrl = targetExt === 'png' ? invoice.snapshot?.secureUrl : invoice.pdf?.secureUrl;
+      if (storedUrl) {
+        cachedBuffer = await fetchTrustedDocumentBuffer(storedUrl);
+      }
+    }
+
+    let pngBuffer: Buffer;
+    let pdfBuffer: Buffer;
+    if (cachedBuffer) {
+      pngBuffer = targetExt === 'png' ? cachedBuffer : Buffer.alloc(0);
+      pdfBuffer = targetExt === 'pdf' ? cachedBuffer : Buffer.alloc(0);
+    } else {
+      const generated = await DocumentGenerationService.generateBuffers(renderData as any);
+      pngBuffer = generated.pngBuffer;
+      pdfBuffer = generated.pdfBuffer;
+    }
+
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
 
-    if (format === 'png') {
+    if (targetExt === 'png') {
       res.setHeader('Content-Type', 'image/png');
-      res.setHeader('Content-Disposition', `attachment; filename="bill-${invoice.invoiceNumber || 'draft'}.png"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
       res.send(pngBuffer);
     } else {
       res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `attachment; filename="bill-${invoice.invoiceNumber || 'draft'}.pdf"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
       res.send(pdfBuffer);
     }
   } catch (err) {
@@ -2066,7 +2131,8 @@ export async function downloadInvoiceFile(req: Request, res: Response, next: Nex
 
 export async function listPayments(req: Request, res: Response, next: NextFunction) {
   try {
-    const invoice = await Invoice.findOne({ _id: req.params.id, businessId: req.businessId });
+    const invoiceId = assertValidObjectId(req.params.id, 'invoiceId');
+    const invoice = await Invoice.findOne({ _id: invoiceId, businessId: req.businessId });
     if (!invoice) {
       return next(new AppError('Invoice not found', 404, 'NOT_FOUND'));
     }
@@ -2087,79 +2153,90 @@ export async function uploadPaymentProof(req: Request, res: Response, next: Next
       return next(new AppError('No proof file provided', 400, 'BAD_REQUEST'));
     }
 
-    const invoice = await Invoice.findOne({ _id: req.params.id, businessId: req.businessId });
+    const invoiceId = assertValidObjectId(req.params.id, 'invoiceId');
+    const invoice = await Invoice.findOne({ _id: invoiceId, businessId: req.businessId });
     if (!invoice) {
       return next(new AppError('Invoice not found', 404, 'NOT_FOUND'));
     }
     assertNormalInvoice(invoice);
 
-    const allowedMimeTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/pdf'];
-    const allowedExtensions = ['png', 'jpg', 'jpeg', 'webp', 'pdf'];
-
-    const fileExt = req.file.originalname.split('.').pop()?.toLowerCase();
-    if (!fileExt || !allowedExtensions.includes(fileExt)) {
-      return next(new AppError('Only PNG, JPG, JPEG, WEBP, and PDF files are allowed', 400, 'BAD_REQUEST'));
-    }
-
-    if (!allowedMimeTypes.includes(req.file.mimetype)) {
-      return next(new AppError('Invalid proof file MIME format', 400, 'BAD_REQUEST'));
-    }
-
-    const maxSizeBytes = 10 * 1024 * 1024;
-    if (req.file.size > maxSizeBytes) {
-      return next(new AppError('File size exceeds the maximum limit of 10MB', 400, 'BAD_REQUEST'));
-    }
+    const validatedFile = await validateAndProcessUpload(req.file, {
+      purpose: 'PROOF',
+      maxSizeBytes: 10 * 1024 * 1024,
+      maxPdfPages: 25,
+    });
 
     let secureUrl = '';
     let publicId = '';
-    let format = fileExt;
+    let format = validatedFile.ext;
 
-    if (isCloudinaryConfigured) {
+    const shouldUseTestMockCloud =
+      process.env.NODE_ENV === 'test' && process.env.FORCE_REAL_CLOUDINARY !== 'true';
+
+    if (shouldUseTestMockCloud || isCloudinaryConfigured) {
       try {
         const folderPath = `businesses/${req.businessId}/invoices/${invoice._id}/proofs`;
-        const uploadResult: any = await new Promise((resolve, reject) => {
-          const stream = cloudinary.uploader.upload_stream(
-            {
-              folder: folderPath,
-              public_id: `${Date.now()}`,
-              resource_type: 'auto',
-            },
-            (error, result) => {
-              if (error) return reject(error);
-              resolve(result);
-            }
-          );
-          stream.write(req.file!.buffer);
-          stream.end();
+        const uploadResult = await uploadBufferToCloudinary(validatedFile.buffer, {
+          folder: folderPath,
+          public_id: `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+          resource_type: validatedFile.resourceType,
+          deliveryType: 'authenticated',
+          format: validatedFile.ext,
         });
 
         secureUrl = uploadResult.secure_url;
         publicId = uploadResult.public_id;
-        format = uploadResult.format || fileExt;
+        format = uploadResult.format || validatedFile.ext;
       } catch (uploadErr: any) {
-        if (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test') {
-          publicId = `mock_proof_${req.businessId}_${Date.now()}`;
-          secureUrl = `https://res.cloudinary.com/mock-cloud/image/upload/v1/${publicId}.png`;
-        } else {
-          return next(new AppError(`Failed to upload proof: ${uploadErr.message}`, 502, 'BAD_GATEWAY'));
-        }
+        return next(new AppError(`Failed to upload proof: ${uploadErr.message}`, 502, 'UPLOAD_FAILED'));
       }
     } else {
-      publicId = `mock_proof_${req.businessId}_${Date.now()}`;
-      secureUrl = `https://res.cloudinary.com/mock-cloud/image/upload/v1/${publicId}.png`;
+      return next(
+        new AppError(
+          'Cloud payment proof storage is not configured. Configure Cloudinary credentials before uploading proofs.',
+          503,
+          'CLOUD_STORAGE_UNAVAILABLE'
+        )
+      );
     }
 
     const proof = {
       publicId,
       secureUrl,
       format,
-      fileType: req.file.mimetype,
+      fileType: validatedFile.mimeType,
+      originalFilename: validatedFile.sanitizedFilename,
+      sizeBytes: validatedFile.sizeBytes,
+      sha256: validatedFile.sha256,
+      deliveryType: 'authenticated' as const,
+      resourceType: validatedFile.resourceType,
       uploadedAt: new Date(),
     };
+
+    const proofSession = await UploadSession.create({
+      businessId: req.businessId,
+      invoiceId: invoice._id,
+      tokenHash: crypto.createHash('sha256').update(crypto.randomBytes(32).toString('hex')).digest('hex'),
+      metadata: {
+        invoiceNumber: invoice.invoiceNumber || null,
+        amountMinor: null,
+        method: null,
+        customerName: invoice.customerSnapshot?.name || null,
+      },
+      status: 'COMPLETED',
+      uploadChannel: 'INVOICE_PROOF',
+      purpose: 'PAYMENT_PROOF',
+      deliveryType: 'authenticated',
+      proof,
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      createdBy: req.user?._id || invoice.createdBy,
+      completedAt: new Date(),
+    });
 
     res.status(200).json({
       success: true,
       data: {
+        sessionId: proofSession._id,
         proof,
       },
     });
@@ -2171,7 +2248,8 @@ export async function uploadPaymentProof(req: Request, res: Response, next: Next
 export async function recordPayment(req: Request, res: Response, next: NextFunction) {
   try {
     const result = await executeInTransaction(async (session) => {
-      const invoice = await Invoice.findOne({ _id: req.params.id, businessId: req.businessId }).session(session);
+      const invoiceId = assertValidObjectId(req.params.id, 'invoiceId');
+      const invoice = await Invoice.findOne({ _id: invoiceId, businessId: req.businessId }).session(session);
       if (!invoice) {
         throw new AppError('Invoice not found', 404, 'NOT_FOUND');
       }
@@ -2181,9 +2259,10 @@ export async function recordPayment(req: Request, res: Response, next: NextFunct
       }
 
       const { amountMinor, method, paymentAccountId, referenceNumber, chequeDetails, proof, paidAt, notes } = req.body;
-      const parsedAmountMinor = Math.round(Number(amountMinor));
-      if (isNaN(parsedAmountMinor) || parsedAmountMinor <= 0) {
-        throw new AppError('Payment amount must be greater than zero', 400, 'BAD_REQUEST');
+      const numericAmount = Number(amountMinor);
+      const parsedAmountMinor = Math.round(numericAmount);
+      if (!Number.isFinite(numericAmount) || parsedAmountMinor <= 0 || parsedAmountMinor > 100_000_000_00) {
+        throw new AppError('Payment amount must be a valid positive amount within permitted bounds', 400, 'BAD_REQUEST');
       }
 
       const confirmedPayments = await Payment.find({
@@ -2298,10 +2377,17 @@ export async function recordPayment(req: Request, res: Response, next: NextFunct
 
       // Structure Proof if provided
       let structuredProof: any = null;
+      let verifiedProofSession: any = null;
       if (proof && proof.secureUrl) {
+        const verifiedProof = await verifyAuthorizedProofAttachment({
+          businessId: String(req.businessId),
+          invoiceId: invoice._id.toString(),
+          proof,
+        });
+        verifiedProofSession = verifiedProof.uploadSession;
         structuredProof = {
-          publicId: proof.publicId || null,
-          secureUrl: proof.secureUrl,
+          publicId: verifiedProof.publicId,
+          secureUrl: verifiedProof.safeSecureUrl,
           format: proof.format || null,
           fileType: proof.fileType || null,
           uploadedAt: proof.uploadedAt ? new Date(proof.uploadedAt) : new Date(),
@@ -2327,6 +2413,13 @@ export async function recordPayment(req: Request, res: Response, next: NextFunct
           status: 'CONFIRMED',
         }
       ], { session });
+
+      if (verifiedProofSession) {
+        await markUploadSessionAttached(verifiedProofSession, {
+          invoiceId: invoice._id,
+          paymentId: payment._id,
+        });
+      }
 
       // Update payment summary on invoice
       const newPaidMinor = currentPaidMinor + parsedAmountMinor;
@@ -2374,7 +2467,8 @@ export async function recordPayment(req: Request, res: Response, next: NextFunct
 export async function reversePayment(req: Request, res: Response, next: NextFunction) {
   try {
     const result = await executeInTransaction(async (session) => {
-      const { id: invoiceId, paymentId } = req.params;
+      const invoiceId = assertValidObjectId(req.params.id, 'invoiceId');
+      const paymentId = assertValidObjectId(req.params.paymentId, 'paymentId');
       const invoice = await Invoice.findOne({ _id: invoiceId, businessId: req.businessId }).session(session);
       if (!invoice) {
         throw new AppError('Invoice not found', 404, 'NOT_FOUND');

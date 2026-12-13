@@ -147,7 +147,7 @@ const hsnSacSchema = z.preprocess(
 );
 
 const quantitySchema = z
-  .number({ invalid_type_error: 'Quantity must be a number' })
+  .number({ error: 'Quantity must be a number' })
   .finite('Quantity must be a finite number')
   .positive('Quantity must be greater than zero')
   .max(MAX_QUANTITY, `Quantity cannot exceed ${MAX_QUANTITY}`)
@@ -168,17 +168,17 @@ const gstItemSchema = z
     uom: z.string().trim().min(1).max(32).optional(),
     quantity: quantitySchema.optional(),
     enteredUnitPriceMinor: z
-      .number({ invalid_type_error: 'enteredUnitPriceMinor must be an integer in paise' })
+      .number({ error: 'enteredUnitPriceMinor must be an integer in paise' })
       .int('enteredUnitPriceMinor must be an integer in paise')
       .nonnegative('enteredUnitPriceMinor cannot be negative')
       .refine((v) => Number.isSafeInteger(v), 'enteredUnitPriceMinor exceeds safe integer limits'),
     gstRateBps: z
-      .number({ invalid_type_error: 'gstRateBps must be an integer' })
+      .number({ error: 'gstRateBps must be an integer' })
       .int('gstRateBps must be an integer')
       .min(0, 'gstRateBps cannot be negative')
       .max(MAX_GST_RATE_BPS, `gstRateBps cannot exceed ${MAX_GST_RATE_BPS}`)
       .optional(),
-    priceIncludesGst: z.boolean({ invalid_type_error: 'priceIncludesGst must be a boolean' }).optional(),
+    priceIncludesGst: z.boolean({ error: 'priceIncludesGst must be a boolean' }).optional(),
     section: z.enum(['ITEM', 'LABOUR', 'PART']).optional(),
   })
   .strict();
@@ -190,6 +190,10 @@ const paymentProofSchema = z
     format: z.string().nullable().optional(),
     fileType: z.string().nullable().optional(),
     originalFilename: z.string().max(260).nullable().optional(),
+    sizeBytes: z.number().int().nonnegative().nullable().optional(),
+    sha256: z.string().max(128).nullable().optional(),
+    deliveryType: z.enum(['upload', 'authenticated']).nullable().optional(),
+    resourceType: z.enum(['image', 'raw']).nullable().optional(),
     uploadedAt: dateValueSchema.nullable().optional(),
   })
   .strict();
@@ -371,7 +375,7 @@ export const recordGstPaymentSchema = z.object({
   body: z
     .object({
       amountMinor: z
-        .number({ invalid_type_error: 'Payment amountMinor must be an integer in paise' })
+        .number({ error: 'Payment amountMinor must be an integer in paise' })
         .int('Payment amountMinor must be an integer in paise')
         .positive('Payment amount must be greater than zero')
         .refine((v) => Number.isSafeInteger(v), 'Payment amount exceeds safe integer limits'),

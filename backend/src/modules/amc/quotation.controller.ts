@@ -10,6 +10,12 @@ import { DocumentGenerationService } from '../../services/DocumentGenerationServ
 import { InvoiceCalculationService } from '../../services/InvoiceCalculationService';
 import { AmcQuotationRenderData } from '../../services/AmcRenderService';
 import { AppError } from '../../middleware/errorHandler';
+import {
+  assertValidObjectId,
+  buildLiteralSearchRegex,
+  parsePaginationParams,
+  parseStringQueryParam,
+} from '../../utils/querySecurity';
 
 const quotationItemSchema = z.object({
   serialNumber: z.number().default(1),
@@ -32,7 +38,7 @@ const createQuotationSchema = z.object({
   taxRateBps: z.number().min(0).default(0),
   termsAndConditions: z.array(z.string()).optional(),
   notes: z.string().nullable().optional(),
-  status: z.enum(['DRAFT', 'SENT', 'ACCEPTED', 'REJECTED', 'CONVERTED_TO_CONTRACT', 'CONVERTED_TO_INVOICE']).optional(),
+  status: z.enum(['DRAFT', 'SENT', 'ACCEPTED', 'REJECTED']).optional(),
 });
 
 const updateQuotationSchema = createQuotationSchema.partial();
@@ -41,30 +47,54 @@ export async function listQuotations(req: Request, res: Response, next: NextFunc
   try {
     const businessId = req.businessId;
     const { customerId, status, quotationType, search } = req.query;
+    const pagination = parsePaginationParams(req.query as Record<string, unknown>, {
+      defaultLimit: 200,
+      maxLimit: 200,
+    });
 
     const query: any = { businessId, active: true };
 
-    if (customerId) {
-      query.customerId = customerId;
+    if (customerId !== undefined && customerId !== '') {
+      query.customerId = assertValidObjectId(customerId, 'customerId');
     }
 
-    if (status && status !== 'ALL') {
-      query.status = status;
+    const parsedStatus = parseStringQueryParam(status, 'status', [
+      'ALL',
+      'DRAFT',
+      'SENT',
+      'ACCEPTED',
+      'REJECTED',
+      'CONVERTED_TO_CONTRACT',
+      'CONVERTED_TO_INVOICE',
+    ]);
+    if (parsedStatus && parsedStatus !== 'ALL') {
+      query.status = parsedStatus;
     }
 
-    if (quotationType && quotationType !== 'ALL') {
-      query.quotationType = quotationType;
+    const parsedType = parseStringQueryParam(quotationType, 'quotationType', [
+      'ALL',
+      'COMPREHENSIVE',
+      'NON_COMPREHENSIVE',
+      'RATE_CARD',
+      'PERIODIC_CONTRACT',
+      'STANDARD',
+      'GENERAL',
+    ]);
+    if (parsedType && parsedType !== 'ALL') {
+      query.quotationType = parsedType;
     }
 
-    if (search && typeof search === 'string') {
-      const searchRegex = new RegExp(search.trim(), 'i');
+    const searchRegex = buildLiteralSearchRegex(search);
+    if (searchRegex) {
       query.$or = [{ quotationNumber: searchRegex }, { notes: searchRegex }];
     }
 
     const quotations = await AmcQuotation.find(query)
       .populate('customerId', 'name contact address taxProfile')
       .populate('convertedContractId', 'contractNumber status')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .skip(pagination.skip)
+      .limit(pagination.limit);
 
     res.status(200).json({
       success: true,
@@ -78,7 +108,7 @@ export async function listQuotations(req: Request, res: Response, next: NextFunc
 export async function getQuotation(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { id } = req.params;
+    const id = assertValidObjectId(req.params.id, 'quotationId');
 
     const quotation = await AmcQuotation.findOne({ _id: id, businessId, active: true })
       .populate('customerId', 'name contact address taxProfile')

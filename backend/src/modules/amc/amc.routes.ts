@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authenticate, requireBusiness, requireRole } from '../../middleware/auth';
+import { privateDocumentRateLimiter, sensitiveMutationRateLimiter } from '../../middleware/rateLimiter';
 import {
   listEquipment,
   getEquipment,
@@ -83,7 +84,7 @@ router.delete('/plans/:id', requireRole(['OWNER', 'ADMIN']), deletePlan);
 // ----------------------------------------------------
 router.get('/quotations', listQuotations);
 router.get('/quotations/:id', getQuotation);
-router.get('/quotations/:id/pdf', generateQuotationPdf);
+router.get('/quotations/:id/pdf', privateDocumentRateLimiter, generateQuotationPdf);
 router.post('/quotations', createQuotation);
 router.patch('/quotations/:id', updateQuotation);
 router.patch('/quotations/:id/status', updateQuotationStatus);
@@ -96,7 +97,7 @@ router.delete('/quotations/:id', requireRole(['OWNER', 'ADMIN']), deleteQuotatio
 // ----------------------------------------------------
 router.get('/contracts', listContracts);
 router.get('/contracts/:id', getContract);
-router.get('/contracts/:id/pdf', generateContractPdf);
+router.get('/contracts/:id/pdf', privateDocumentRateLimiter, generateContractPdf);
 router.post('/contracts', createContract);
 router.patch('/contracts/:id/status', requireRole(['OWNER', 'ADMIN']), updateContractStatus);
 router.patch('/contracts/:id/payment', requireRole(['OWNER', 'ADMIN']), updateContractPayment);
@@ -111,10 +112,10 @@ router.post('/contracts/:contractId/generate-visits', generateContractVisits);
 router.get('/visits', listVisits);
 router.post('/visits', createServiceVisit);
 router.get('/technicians', listTechnicians);
-router.post('/technicians', requireRole(['OWNER', 'ADMIN']), createTechnician);
-router.patch('/technicians/:id', requireRole(['OWNER', 'ADMIN']), updateTechnician);
-router.delete('/technicians/:id', requireRole(['OWNER', 'ADMIN']), deleteTechnician);
-router.post('/technicians/:id/invite', requireRole(['OWNER', 'ADMIN']), inviteTechnicianAccess);
+router.post('/technicians', requireRole(['OWNER', 'ADMIN']), sensitiveMutationRateLimiter, createTechnician);
+router.patch('/technicians/:id', requireRole(['OWNER', 'ADMIN']), sensitiveMutationRateLimiter, updateTechnician);
+router.delete('/technicians/:id', requireRole(['OWNER', 'ADMIN']), sensitiveMutationRateLimiter, deleteTechnician);
+router.post('/technicians/:id/invite', requireRole(['OWNER', 'ADMIN']), sensitiveMutationRateLimiter, inviteTechnicianAccess);
 router.get('/visits/:id', getVisit);
 router.patch('/visits/:id/status', updateVisitStatus);
 router.patch('/visits/:id/assign', assignTechnician);

@@ -8,8 +8,18 @@ import {
 } from '../../database/models/Purchase';
 import { Vendor } from '../../database/models/Vendor';
 import { Product } from '../../database/models/Product';
+import { PaymentAccount } from '../../database/models/PaymentAccount';
 import { InvoiceSequence } from '../../database/models/InvoiceSequence';
 import { AppError } from '../../middleware/errorHandler';
+import { recordAuditLogSafely } from '../../utils/audit-logger';
+import {
+  assertValidObjectId,
+  buildLiteralSearchRegex,
+  parseDateQueryParam,
+  parsePaginationParams,
+  parseStringQueryParam,
+  validateTrustedProofUrl,
+} from '../../utils/querySecurity';
 import { processReceiving } from './receiving.controller';
 
 import { VendorPayment } from '../../database/models/VendorPayment';
@@ -104,20 +114,21 @@ export async function checkDuplicateInvoice(req: Request, res: Response, next: N
     const businessId = req.businessId;
     const { vendorId, vendorInvoiceNumber, excludePurchaseId } = req.query;
 
-    if (!vendorId || !vendorInvoiceNumber) {
+    const cleanVendorInv = parseStringQueryParam(vendorInvoiceNumber, 'vendorInvoiceNumber', undefined, { maxLength: 100 });
+    if (!vendorId || !cleanVendorInv) {
       res.json({ success: true, isDuplicate: false });
       return;
     }
 
     const query: any = {
       businessId,
-      vendorId,
-      vendorInvoiceNumber: (vendorInvoiceNumber as string).trim(),
+      vendorId: assertValidObjectId(vendorId, 'vendorId'),
+      vendorInvoiceNumber: cleanVendorInv,
       status: { $ne: 'CANCELLED' },
     };
 
-    if (excludePurchaseId) {
-      query._id = { $ne: excludePurchaseId };
+    if (excludePurchaseId !== undefined && excludePurchaseId !== '') {
+      query._id = { $ne: assertValidObjectId(excludePurchaseId, 'excludePurchaseId') };
     }
 
     const existing = await Purchase.findOne(query).select('purchaseNumber vendorInvoiceNumber purchaseDate');
@@ -158,39 +169,60 @@ export async function listPurchases(req: Request, res: Response, next: NextFunct
       endDate,
     } = req.query;
 
+    const pagination = parsePaginationParams(req.query as Record<string, unknown>, {
+      defaultLimit: 200,
+      maxLimit: 200,
+    });
+
     const query: any = { businessId };
 
-    if (vendorId && vendorId !== 'ALL') {
-      query.vendorId = vendorId;
+    if (vendorId !== undefined && vendorId !== '' && vendorId !== 'ALL') {
+      query.vendorId = assertValidObjectId(vendorId, 'vendorId');
     }
 
-    if (purchaseType && purchaseType !== 'ALL') {
-      query.purchaseType = purchaseType;
+    const parsedType = parseStringQueryParam(purchaseType, 'purchaseType', ['ALL', 'DIRECT_PURCHASE', 'ORDERED_PURCHASE']);
+    if (parsedType && parsedType !== 'ALL') {
+      query.purchaseType = parsedType;
     }
 
-    if (receivingStatus && receivingStatus !== 'ALL') {
-      query.receivingStatus = receivingStatus;
+    const parsedRecv = parseStringQueryParam(receivingStatus, 'receivingStatus', [
+      'ALL',
+      'NOT_RECEIVED',
+      'PARTIALLY_RECEIVED',
+      'FULLY_RECEIVED',
+    ]);
+    if (parsedRecv && parsedRecv !== 'ALL') {
+      query.receivingStatus = parsedRecv;
     }
 
-    if (paymentStatus && paymentStatus !== 'ALL') {
-      query.paymentStatus = paymentStatus;
+    const parsedPayStatus = parseStringQueryParam(paymentStatus, 'paymentStatus', [
+      'ALL',
+      'UNPAID',
+      'PARTIALLY_PAID',
+      'PAID',
+    ]);
+    if (parsedPayStatus && parsedPayStatus !== 'ALL') {
+      query.paymentStatus = parsedPayStatus;
     }
 
-    if (status && status !== 'ALL') {
-      query.status = status;
+    const parsedStatus = parseStringQueryParam(status, 'status', ['ALL', 'DRAFT', 'CONFIRMED', 'CANCELLED']);
+    if (parsedStatus && parsedStatus !== 'ALL') {
+      query.status = parsedStatus;
     } else {
       // Default exclude cancelled unless explicitly requested
       query.status = { $ne: 'CANCELLED' };
     }
 
-    if (startDate || endDate) {
+    const startParsed = parseDateQueryParam(startDate, 'startDate');
+    const endParsed = parseDateQueryParam(endDate, 'endDate', true);
+    if (startParsed || endParsed) {
       query.purchaseDate = {};
-      if (startDate) query.purchaseDate.$gte = new Date(startDate as string);
-      if (endDate) query.purchaseDate.$lte = new Date(endDate as string);
+      if (startParsed) query.purchaseDate.$gte = startParsed;
+      if (endParsed) query.purchaseDate.$lte = endParsed;
     }
 
-    if (search && typeof search === 'string' && search.trim()) {
-      const regex = new RegExp(search.trim(), 'i');
+    const regex = buildLiteralSearchRegex(search);
+    if (regex) {
       query.$or = [
         { purchaseNumber: regex },
         { vendorInvoiceNumber: regex },
@@ -201,6 +233,8 @@ export async function listPurchases(req: Request, res: Response, next: NextFunct
       .populate('vendorId', 'name vendorCode mobile gstNumber')
       .populate('createdBy', 'name email')
       .sort({ purchaseDate: -1, createdAt: -1 })
+      .skip(pagination.skip)
+      .limit(pagination.limit)
       .lean();
 
     // Summary calculation
@@ -243,7 +277,7 @@ export async function listPurchases(req: Request, res: Response, next: NextFunct
 export async function getPurchase(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { purchaseId } = req.params;
+    const purchaseId = assertValidObjectId(req.params.purchaseId, 'purchaseId');
 
     const purchase = await Purchase.findOne({ _id: purchaseId, businessId })
       .populate('vendorId', 'name vendorCode contactPerson mobile alternateMobile email address city state pincode gstNumber paymentTerms')
@@ -370,6 +404,9 @@ export async function executeCreatePurchaseCore(params: {
   let paymentStatus: PaymentStatus = 'UNPAID';
 
   if (paymentInput && paymentInput.amount > 0) {
+    if (!Number.isFinite(paymentInput.amount) || paymentInput.amount > 100_000_000) {
+      throw new AppError('Invalid payment amount', 400, 'INVALID_AMOUNT');
+    }
     if (paymentInput.amount > grandTotal) {
       throw new AppError(
         `Payment amount (₹${paymentInput.amount}) cannot exceed purchase grand total (₹${grandTotal}).`,
@@ -380,10 +417,24 @@ export async function executeCreatePurchaseCore(params: {
     if (!paymentInput.paymentMethod) {
       throw new AppError('Payment method is required when amount paid is greater than 0', 400, 'PAYMENT_METHOD_REQUIRED');
     }
+    if (paymentInput.paymentAccountId) {
+      const acctId = assertValidObjectId(paymentInput.paymentAccountId, 'paymentAccountId');
+      const accountExists = await PaymentAccount.findOne({ _id: acctId, businessId, active: true }).lean();
+      if (!accountExists) {
+        throw new AppError('Selected payment account not found or inactive in this business', 404, 'PAYMENT_ACCOUNT_NOT_FOUND');
+      }
+    }
     paidAmount = Math.round(paymentInput.amount * 100) / 100;
     outstandingAmount = Math.max(0, Math.round((grandTotal - paidAmount) * 100) / 100);
     paymentStatus = calculatePaymentStatus(grandTotal, paidAmount);
   }
+
+  const sanitizedAttachments = Array.isArray((validated as any).billAttachments)
+    ? (validated as any).billAttachments.map((att: any) => ({
+        ...att,
+        fileUrl: att?.fileUrl ? validateTrustedProofUrl(String(att.fileUrl), String(businessId)) : att?.fileUrl,
+      }))
+    : [];
 
   let purchase: any;
   try {
@@ -407,7 +458,7 @@ export async function executeCreatePurchaseCore(params: {
       outstandingAmount,
       items: processedItems,
       notes: validated.notes?.trim() || null,
-      billAttachments: (validated as any).billAttachments || [],
+      billAttachments: sanitizedAttachments,
       sourceDraftId: validated.sourceDraftId ? new Types.ObjectId(validated.sourceDraftId) : null,
       createdBy: userId ? new Types.ObjectId(userId) : undefined,
     });
@@ -454,6 +505,25 @@ export async function executeCreatePurchaseCore(params: {
     });
   }
 
+  if (userId) {
+    await recordAuditLogSafely({
+      businessId: String(businessId),
+      actorId: String(userId),
+      action: 'PURCHASE_CREATED',
+      entity: 'PURCHASE',
+      entityId: purchase._id,
+      eventKey: `PURCHASE_CREATED:${purchase._id.toString()}`,
+      previousState: null,
+      newState: {
+        purchaseNumber: purchase.purchaseNumber,
+        vendorId: purchase.vendorId,
+        totalAmount: purchase.totalAmount,
+        paidAmount: purchase.paidAmount,
+        paymentStatus: purchase.paymentStatus,
+      },
+    });
+  }
+
   return purchase;
 }
 
@@ -492,7 +562,7 @@ export async function createPurchase(req: Request, res: Response, next: NextFunc
 export async function cancelPurchase(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { purchaseId } = req.params;
+    const purchaseId = assertValidObjectId(req.params.purchaseId, 'purchaseId');
 
     const purchase = await Purchase.findOne({ _id: purchaseId, businessId });
     if (!purchase) {
@@ -521,6 +591,19 @@ export async function cancelPurchase(req: Request, res: Response, next: NextFunc
 
     purchase.status = 'CANCELLED';
     await purchase.save();
+
+    if (req.user?._id) {
+      await recordAuditLogSafely({
+        businessId: String(businessId),
+        actorId: String(req.user._id),
+        action: 'PURCHASE_CANCELLED',
+        entity: 'PURCHASE',
+        entityId: purchase._id,
+        eventKey: `PURCHASE_CANCELLED:${purchase._id.toString()}`,
+        previousState: { status: 'CONFIRMED' },
+        newState: { status: 'CANCELLED' },
+      });
+    }
 
     res.json({
       success: true,

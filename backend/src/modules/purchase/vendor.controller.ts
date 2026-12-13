@@ -4,6 +4,12 @@ import { Types } from 'mongoose';
 import { Vendor } from '../../database/models/Vendor';
 import { Purchase } from '../../database/models/Purchase';
 import { AppError } from '../../middleware/errorHandler';
+import {
+  assertValidObjectId,
+  buildLiteralSearchRegex,
+  parseBooleanQueryParam,
+  parsePaginationParams,
+} from '../../utils/querySecurity';
 
 export const vendorSchema = z.object({
   vendorCode: z.string().trim().optional(),
@@ -31,14 +37,19 @@ export async function listVendors(req: Request, res: Response, next: NextFunctio
   try {
     const businessId = req.businessId;
     const { search, isActive } = req.query;
+    const pagination = parsePaginationParams(req.query as Record<string, unknown>, {
+      defaultLimit: 200,
+      maxLimit: 200,
+    });
 
     const query: any = { businessId };
-    if (isActive !== undefined) {
-      query.isActive = isActive === 'true';
+    const activeFlag = parseBooleanQueryParam(isActive, 'isActive');
+    if (activeFlag !== undefined) {
+      query.isActive = activeFlag;
     }
 
-    if (search && typeof search === 'string' && search.trim()) {
-      const regex = new RegExp(search.trim(), 'i');
+    const regex = buildLiteralSearchRegex(search);
+    if (regex) {
       query.$or = [
         { name: regex },
         { vendorCode: regex },
@@ -48,7 +59,11 @@ export async function listVendors(req: Request, res: Response, next: NextFunctio
       ];
     }
 
-    const vendors = await Vendor.find(query).sort({ name: 1 }).lean();
+    const vendors = await Vendor.find(query)
+      .sort({ name: 1 })
+      .skip(pagination.skip)
+      .limit(pagination.limit)
+      .lean();
 
     // Fetch aggregate financial stats per vendor
     const vendorIds = vendors.map((v) => v._id);
@@ -110,7 +125,7 @@ export async function listVendors(req: Request, res: Response, next: NextFunctio
 export async function getVendor(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { vendorId } = req.params;
+    const vendorId = assertValidObjectId(req.params.vendorId, 'vendorId').toString();
 
     const vendor = await Vendor.findOne({ _id: vendorId, businessId }).lean();
     if (!vendor) {
@@ -248,7 +263,7 @@ export async function createVendor(req: Request, res: Response, next: NextFuncti
 export async function updateVendor(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { vendorId } = req.params;
+    const vendorId = assertValidObjectId(req.params.vendorId, 'vendorId');
     const validated = updateVendorSchema.parse(req.body);
 
     const vendor = await Vendor.findOneAndUpdate(
@@ -278,7 +293,7 @@ export async function updateVendor(req: Request, res: Response, next: NextFuncti
 export async function toggleVendorStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { vendorId } = req.params;
+    const vendorId = assertValidObjectId(req.params.vendorId, 'vendorId');
 
     const vendor = await Vendor.findOne({ _id: vendorId, businessId });
     if (!vendor) {

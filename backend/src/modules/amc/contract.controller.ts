@@ -14,6 +14,14 @@ import { PaymentAccount } from '../../database/models/PaymentAccount';
 import { DocumentGenerationService } from '../../services/DocumentGenerationService';
 import { AmcContractRenderData } from '../../services/AmcRenderService';
 import { AppError } from '../../middleware/errorHandler';
+import {
+  assertValidObjectId,
+  buildLiteralSearchRegex,
+  parsePaginationParams,
+  parseStringQueryParam,
+} from '../../utils/querySecurity';
+import { markUploadSessionAttached, verifyAuthorizedProofAttachment } from '../../services/fileSecurity';
+import { recordAuditLogSafely } from '../../utils/audit-logger';
 
 const coveredUnitSchema = z.object({
   acEquipmentId: z.string().min(1, 'AC Equipment ID is required'),
@@ -133,30 +141,51 @@ export async function listContracts(req: Request, res: Response, next: NextFunct
   try {
     const businessId = req.businessId;
     const { customerId, status, search, expiringDays } = req.query;
+    const pagination = parsePaginationParams(req.query as Record<string, unknown>, {
+      defaultLimit: 200,
+      maxLimit: 200,
+    });
 
     const query: any = { businessId, active: true };
 
-    if (customerId) {
-      query.customerId = customerId;
+    if (customerId !== undefined && customerId !== '') {
+      query.customerId = assertValidObjectId(customerId, 'customerId');
     }
 
-    if (status && status !== 'ALL') {
-      query.status = status;
+    const parsedStatus = parseStringQueryParam(status, 'status', [
+      'ALL',
+      'DRAFT',
+      'PENDING_APPROVAL',
+      'PENDING_PAYMENT',
+      'ACTIVE',
+      'EXPIRED',
+      'TERMINATED',
+      'CANCELLED',
+      'SUSPENDED',
+    ]);
+    if (parsedStatus && parsedStatus !== 'ALL') {
+      query.status = parsedStatus;
     }
 
-    if (expiringDays && !isNaN(Number(expiringDays))) {
+    if (expiringDays !== undefined && expiringDays !== '') {
+      if (typeof expiringDays !== 'string' && typeof expiringDays !== 'number') {
+        throw new AppError('Invalid expiringDays parameter', 400, 'INVALID_QUERY_PARAM');
+      }
       const days = Number(expiringDays);
+      if (!Number.isFinite(days) || days < 0 || days > 3650) {
+        throw new AppError('expiringDays must be between 0 and 3650', 400, 'INVALID_QUERY_PARAM');
+      }
       const now = new Date();
       const futureDate = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
       query.status = 'ACTIVE';
       query.endDate = { $gte: now, $lte: futureDate };
     }
 
-    if (search && typeof search === 'string' && search.trim()) {
-      const searchRegex = new RegExp(search.trim(), 'i');
+    const searchRegex = buildLiteralSearchRegex(search);
+    if (searchRegex) {
       const matchingCustomers = await Customer.find({
         businessId,
-        $or: [{ name: searchRegex }, { companyName: searchRegex }, { phone: searchRegex }],
+        $or: [{ name: searchRegex }, { companyName: searchRegex }, { 'contact.phone': searchRegex }],
       }).select('_id');
       const customerIds = matchingCustomers.map((c) => c._id);
 
@@ -172,7 +201,9 @@ export async function listContracts(req: Request, res: Response, next: NextFunct
       .populate('coveredUnits.acEquipmentId', 'brand tonnage modelNumber serialNumber installationLocation')
       .populate('previousContractId', 'contractNumber status')
       .populate('renewedByContractId', 'contractNumber status')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .skip(pagination.skip)
+      .limit(pagination.limit);
 
     res.status(200).json({
       success: true,
@@ -533,7 +564,7 @@ export async function convertQuotationToContract(req: Request, res: Response, ne
 export async function updateContractStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { id } = req.params;
+    const id = assertValidObjectId(req.params.id, 'contractId');
     const { status } = req.body;
 
     const allowed = ['DRAFT', 'PENDING_APPROVAL', 'PENDING_PAYMENT', 'ACTIVE', 'EXPIRED', 'TERMINATED', 'CANCELLED', 'SUSPENDED'];
@@ -546,8 +577,21 @@ export async function updateContractStatus(req: Request, res: Response, next: Ne
       return next(new AppError('Contract not found', 404, 'CONTRACT_NOT_FOUND'));
     }
 
+    const prevStatus = contract.status;
     contract.status = status;
     await contract.save();
+
+    if (req.user?._id) {
+      await recordAuditLogSafely({
+        businessId: String(businessId),
+        actorId: String(req.user._id),
+        action: 'AMC_CONTRACT_STATUS_UPDATED',
+        entity: 'AMC',
+        entityId: contract._id,
+        previousState: { status: prevStatus },
+        newState: { status: contract.status },
+      });
+    }
 
     res.status(200).json({
       success: true,
@@ -631,7 +675,7 @@ export async function renewContract(req: Request, res: Response, next: NextFunct
 export async function deleteContract(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { id } = req.params;
+    const id = assertValidObjectId(req.params.id, 'contractId');
 
     const contract = await AmcContract.findOne({ _id: id, businessId });
     if (!contract) {
@@ -643,6 +687,18 @@ export async function deleteContract(req: Request, res: Response, next: NextFunc
 
     // Delete contract
     await AmcContract.deleteOne({ _id: id, businessId });
+
+    if (req.user?._id) {
+      await recordAuditLogSafely({
+        businessId: String(businessId),
+        actorId: String(req.user._id),
+        action: 'AMC_CONTRACT_DELETED',
+        entity: 'AMC',
+        entityId: contract._id,
+        previousState: { contractNumber: contract.contractNumber, status: contract.status },
+        newState: null,
+      });
+    }
 
     res.status(200).json({
       success: true,
@@ -659,7 +715,7 @@ export async function deleteContract(req: Request, res: Response, next: NextFunc
 export async function updateContractPayment(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const businessId = req.businessId;
-    const { id } = req.params;
+    const id = assertValidObjectId(req.params.id, 'contractId');
     const {
       paymentStatus,
       paidAmount,
@@ -700,33 +756,60 @@ export async function updateContractPayment(req: Request, res: Response, next: N
 
     // 2. Process New Payment Transaction Receipt (if paymentMethod or receipt amount provided)
     const receiptAmount = paidAmount !== undefined ? Number(paidAmount) : (req.body.amount !== undefined ? Number(req.body.amount) : null);
+    if (receiptAmount !== null && (!Number.isFinite(receiptAmount) || receiptAmount < 0 || receiptAmount > 100_000_000)) {
+      return next(new AppError('Invalid contract payment amount', 400, 'INVALID_PAYMENT_AMOUNT'));
+    }
 
     if (isNewPaymentRecord && receiptAmount !== null && receiptAmount > 0) {
+      let resolvedAccountId: any = null;
       let paymentAccountSnapshot: any = null;
       if (paymentAccountId) {
-        const acc = await PaymentAccount.findOne({ _id: paymentAccountId, businessId });
-        if (acc) {
-          paymentAccountSnapshot = {
-            name: acc.name,
-            type: acc.type,
-            displayName: acc.displayName,
-            bankName: acc.bankName || null,
-            maskedAccountNumber: acc.maskedAccountNumber || null,
-            ifsc: acc.ifsc || null,
-            upiId: acc.upiId || null,
-          };
+        const accountObjId = assertValidObjectId(paymentAccountId, 'paymentAccountId');
+        const acc = await PaymentAccount.findOne({ _id: accountObjId, businessId });
+        if (!acc) {
+          return next(new AppError('Payment account not found in this business', 404, 'PAYMENT_ACCOUNT_NOT_FOUND'));
         }
+        if (!acc.active) {
+          return next(new AppError('Selected payment account is inactive', 400, 'PAYMENT_ACCOUNT_INACTIVE'));
+        }
+        resolvedAccountId = acc._id;
+        paymentAccountSnapshot = {
+          name: acc.name,
+          type: acc.type,
+          displayName: acc.displayName,
+          bankName: acc.bankName || null,
+          maskedAccountNumber: acc.maskedAccountNumber || null,
+          ifsc: acc.ifsc || null,
+          upiId: acc.upiId || null,
+        };
+      }
+
+      let safeProof = null;
+      let verifiedProofSession: any = null;
+      if (proof && proof.secureUrl) {
+        const verifiedProof = await verifyAuthorizedProofAttachment({
+          businessId: String(businessId),
+          proof,
+        });
+        verifiedProofSession = verifiedProof.uploadSession;
+        safeProof = {
+          publicId: verifiedProof.publicId,
+          secureUrl: verifiedProof.safeSecureUrl,
+          format: proof.format || null,
+          fileType: proof.fileType || null,
+          uploadedAt: proof.uploadedAt ? new Date(proof.uploadedAt) : new Date(),
+        };
       }
 
       const paymentRecord: any = {
         amount: receiptAmount,
         paidAt: req.body.paidAt ? new Date(req.body.paidAt) : new Date(),
         method: paymentMethod || 'CASH',
-        paymentAccountId: paymentAccountId || null,
+        paymentAccountId: resolvedAccountId,
         paymentAccountSnapshot,
         referenceNumber: referenceNumber || null,
         chequeDetails: chequeDetails || null,
-        proof: proof || null,
+        proof: safeProof,
         notes: notes || null,
       };
 
@@ -734,6 +817,12 @@ export async function updateContractPayment(req: Request, res: Response, next: N
         contract.paymentRecords = [];
       }
       contract.paymentRecords.push(paymentRecord);
+      const savedPaymentRecord = contract.paymentRecords[contract.paymentRecords.length - 1] as any;
+      if (verifiedProofSession) {
+        await markUploadSessionAttached(verifiedProofSession, {
+          paymentId: savedPaymentRecord?._id || contract._id,
+        });
+      }
 
       // Increase total paid amount
       const updatedTotalPaid = (contract.financials.paidAmount || 0) + receiptAmount;
