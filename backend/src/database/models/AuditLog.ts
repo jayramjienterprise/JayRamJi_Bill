@@ -1,10 +1,21 @@
 import mongoose, { Schema, Document } from 'mongoose';
 
+export type AuditEntityType =
+  | 'INVOICE'
+  | 'PAYMENT'
+  | 'SHARE_LINK'
+  | 'BUSINESS'
+  | 'PURCHASE'
+  | 'VENDOR_PAYMENT'
+  | 'INVENTORY'
+  | 'AMC'
+  | 'ASSET';
+
 export interface IAuditLog extends Document {
   businessId: mongoose.Types.ObjectId;
   actorId: mongoose.Types.ObjectId;
   action: string;
-  entity: 'INVOICE' | 'PAYMENT' | 'SHARE_LINK' | 'BUSINESS';
+  entity: AuditEntityType;
   entityId: mongoose.Types.ObjectId;
   eventKey?: string | null;
   previousState: any;
@@ -20,7 +31,7 @@ const AuditLogSchema = new Schema<IAuditLog>({
   entity: {
     type: String,
     required: true,
-    enum: ['INVOICE', 'PAYMENT', 'SHARE_LINK', 'BUSINESS'],
+    enum: ['INVOICE', 'PAYMENT', 'SHARE_LINK', 'BUSINESS', 'PURCHASE', 'VENDOR_PAYMENT', 'INVENTORY', 'AMC', 'ASSET'],
     index: true,
   },
   entityId: { type: Schema.Types.ObjectId, required: true, index: true },
