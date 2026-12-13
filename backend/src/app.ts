@@ -3,11 +3,13 @@ import cors from 'cors';
 import mongoose from 'mongoose';
 import cookieParser from 'cookie-parser';
 import morgan from 'morgan';
-import { env } from './config/env';
+import { env, resolveExpressTrustProxy } from './config/env';
 import { isOriginAllowed } from './config/cors';
 import { connectDatabase } from './database/db';
 import { errorHandler } from './middleware/errorHandler';
 import { enforceCsrfProtection } from './middleware/csrf';
+import { rejectUnsafeMongoKeysMiddleware } from './utils/querySecurity';
+import { sanitizeLoggedPath } from './services/securityMonitor';
 
 import authRouter from './modules/auth/auth.routes';
 import businessRouter from './modules/business/business.routes';
@@ -26,10 +28,12 @@ import amcRouter from './modules/amc/amc.routes';
 import purchaseRouter from './modules/purchase/purchase.routes';
 import vendorRouter from './modules/purchase/vendor.routes';
 import conditionRouter from './modules/condition/condition.routes';
+import fileRouter from './modules/file/file.routes';
+import securityRouter from './modules/security/security.routes';
 
 const app: Express = express();
 app.disable('x-powered-by');
-app.set('trust proxy', 1);
+app.set('trust proxy', resolveExpressTrustProxy(env.TRUST_PROXY_HOPS));
 
 // Auto-connect to database on incoming requests if disconnected
 app.use((_req, _res, next) => {
@@ -96,10 +100,12 @@ app.use(cookieParser());
 app.use(enforceCsrfProtection);
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(rejectUnsafeMongoKeysMiddleware);
 
-// Dev HTTP Logger
+// Dev / Access HTTP Logger (sanitized against public share, mobile QR, and reset tokens)
+morgan.token('safe-url', (req: express.Request) => sanitizeLoggedPath(req.originalUrl || req.url));
 if (env.NODE_ENV !== 'test') {
-  app.use(morgan('dev'));
+  app.use(morgan(':method :safe-url :status :res[content-length] - :response-time ms'));
 }
 
 // ----------------------------------------------------
@@ -145,6 +151,8 @@ apiRouter.use('/amc', amcRouter);
 apiRouter.use('/purchases', purchaseRouter);
 apiRouter.use('/vendors', vendorRouter);
 apiRouter.use('/conditions', conditionRouter);
+apiRouter.use('/files', fileRouter);
+apiRouter.use('/security', securityRouter);
 
 // Support direct /api, same-domain proxy /api/backend/api, and /api/backend
 app.use('/api', apiRouter);

@@ -45,6 +45,8 @@ export async function idempotency(req: Request, res: Response, next: NextFunctio
     if (!businessId) {
       return next(new AppError('Business workspace context is required for idempotent requests', 400, 'BAD_REQUEST'));
     }
+    const actorId = req.user?._id ? String(req.user._id) : null;
+    const actorRole = req.membership?.role || null;
 
     const { method, path, requestHash } = buildRequestFingerprint(req);
 
@@ -58,6 +60,24 @@ export async function idempotency(req: Request, res: Response, next: NextFunctio
             'Idempotency key cannot be reused for a different operation or payload',
             409,
             'IDEMPOTENCY_KEY_REUSE_CONFLICT'
+          )
+        );
+      }
+      if (!existing.actorId || !actorId || String(existing.actorId) !== actorId) {
+        return next(
+          new AppError(
+            'Idempotency key cannot be replayed by a different or unverified user account',
+            409,
+            'IDEMPOTENCY_ACTOR_MISMATCH'
+          )
+        );
+      }
+      if (!existing.actorRole || !actorRole || existing.actorRole !== actorRole) {
+        return next(
+          new AppError(
+            'Idempotency replay blocked because actor workspace permissions are missing or have changed',
+            403,
+            'IDEMPOTENCY_PRIVILEGE_CHANGED'
           )
         );
       }
@@ -84,6 +104,8 @@ export async function idempotency(req: Request, res: Response, next: NextFunctio
       await IdempotencyKey.create({
         key,
         businessId,
+        actorId,
+        actorRole,
         method,
         path,
         requestHash,
@@ -100,6 +122,24 @@ export async function idempotency(req: Request, res: Response, next: NextFunctio
               'Idempotency key cannot be reused for a different operation or payload',
               409,
               'IDEMPOTENCY_KEY_REUSE_CONFLICT'
+            )
+          );
+        }
+        if (raceExisting && (!raceExisting.actorId || !actorId || String(raceExisting.actorId) !== actorId)) {
+          return next(
+            new AppError(
+              'Idempotency key cannot be replayed by a different user account',
+              409,
+              'IDEMPOTENCY_ACTOR_MISMATCH'
+            )
+          );
+        }
+        if (raceExisting && (!raceExisting.actorRole || !actorRole || raceExisting.actorRole !== actorRole)) {
+          return next(
+            new AppError(
+              'Idempotency replay blocked because actor workspace permissions are missing or have changed',
+              403,
+              'IDEMPOTENCY_PRIVILEGE_CHANGED'
             )
           );
         }

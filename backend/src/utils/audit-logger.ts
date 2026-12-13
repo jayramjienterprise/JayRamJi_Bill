@@ -1,11 +1,11 @@
 import mongoose, { ClientSession } from 'mongoose';
-import { AuditLog } from '../database/models/AuditLog';
+import { AuditLog, AuditEntityType } from '../database/models/AuditLog';
 
 export interface RecordAuditLogInput {
   businessId: string | mongoose.Types.ObjectId;
   actorId: string | mongoose.Types.ObjectId;
   action: string;
-  entity: 'INVOICE' | 'PAYMENT' | 'SHARE_LINK' | 'BUSINESS';
+  entity: AuditEntityType;
   entityId: string | mongoose.Types.ObjectId;
   eventKey?: string | null;
   previousState?: any;

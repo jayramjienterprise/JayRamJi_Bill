@@ -19,6 +19,11 @@ const envSchema = z.object({
   JWT_ISSUER: z.string().default('jayramji-bill-api'),
   JWT_AUDIENCE: z.string().default('jayramji-bill-app'),
   JWT_EXPIRES_IN: z.string().default('7d'),
+  TOTP_ENCRYPTION_KEY: z.string().optional().default(''),
+  TRUST_PROXY_HOPS: z.string().optional().default('1'),
+  RATE_LIMIT_STORE: z.enum(['mongodb', 'memory']).optional().default('mongodb'),
+  REQUIRE_SENSITIVE_REAUTH: z.string().optional().default('false'),
+  TWO_FACTOR_CHALLENGE_TTL_SECONDS: z.coerce.number().default(300),
   EMAIL_USER: z.string().optional().default(''),
   EMAIL_PASS: z.string().optional().default(''),
   EMAIL_SERVICE: z.string().optional().default(''),
@@ -69,6 +74,11 @@ if (!parsed.success) {
     JWT_ISSUER: process.env.JWT_ISSUER || 'jayramji-bill-api',
     JWT_AUDIENCE: process.env.JWT_AUDIENCE || 'jayramji-bill-app',
     JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || '7d',
+    TOTP_ENCRYPTION_KEY: process.env.TOTP_ENCRYPTION_KEY || '',
+    TRUST_PROXY_HOPS: process.env.TRUST_PROXY_HOPS || '1',
+    RATE_LIMIT_STORE: (process.env.RATE_LIMIT_STORE as any) || 'mongodb',
+    REQUIRE_SENSITIVE_REAUTH: process.env.REQUIRE_SENSITIVE_REAUTH || 'false',
+    TWO_FACTOR_CHALLENGE_TTL_SECONDS: Number(process.env.TWO_FACTOR_CHALLENGE_TTL_SECONDS) || 300,
     EMAIL_USER: process.env.EMAIL_USER || '',
     EMAIL_PASS: process.env.EMAIL_PASS || '',
     EMAIL_SERVICE: process.env.EMAIL_SERVICE || '',
@@ -109,9 +119,55 @@ const KNOWN_INSECURE_SECRETS = new Set([
   'development_jwt_signing_secret_key_1234567890',
   'your_jwt_secret_key_change_in_production_1234567890',
   'jre_internal_email_secret_key_2026',
+  'dev_totp_encryption_secret_key_not_for_production_123456',
+  'your_totp_encryption_key_change_in_production_123456',
   'secret',
   'changeme',
 ]);
+
+export function resolveExpressTrustProxy(rawValue?: string | null): number | string | string[] | false {
+  const raw = String(rawValue ?? '').trim();
+  if (!raw || raw.toLowerCase() === 'false' || raw === '0') {
+    return false;
+  }
+  if (raw.toLowerCase() === 'true') {
+    // Unbounded true trusts arbitrary client X-Forwarded-For headers; clamp safely outside explicit misconfig error
+    return 1;
+  }
+  if (/^\d+$/.test(raw)) {
+    const hops = Number(raw);
+    return hops > 0 ? Math.min(hops, 10) : false;
+  }
+  const parts = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 1) return parts[0];
+  return parts.length > 1 ? parts : false;
+}
+
+export function getTotpEncryptionKeyBuffer(): Buffer {
+  const configured = String(process.env.TOTP_ENCRYPTION_KEY ?? validatedEnv.TOTP_ENCRYPTION_KEY ?? '').trim();
+  const nodeEnv = String(process.env.NODE_ENV ?? validatedEnv.NODE_ENV ?? 'development');
+
+  if (!configured) {
+    if (nodeEnv === 'production' && !process.env.JEST_WORKER_ID) {
+      throw new Error('TOTP_ENCRYPTION_KEY must be configured in production before encrypting or decrypting 2FA secrets.');
+    }
+    const devFallback = 'dev_totp_encryption_secret_key_not_for_production_123456';
+    return cryptoKeyFromSecret(devFallback);
+  }
+
+  return cryptoKeyFromSecret(configured);
+}
+
+function cryptoKeyFromSecret(secret: string): Buffer {
+  const nodeCrypto = require('crypto') as typeof import('crypto');
+  if (/^[0-9a-fA-F]{64}$/.test(secret)) {
+    return Buffer.from(secret, 'hex');
+  }
+  return nodeCrypto.createHash('sha256').update(secret, 'utf8').digest();
+}
 
 export function validateProductionEnvironment(
   target: Partial<Env> & { PUPPETEER_EXECUTABLE_PATH?: string } = validatedEnv
@@ -159,6 +215,22 @@ export function validateProductionEnvironment(
 
   if (!target.CLOUDINARY_CLOUD_NAME || !target.CLOUDINARY_API_KEY || !target.CLOUDINARY_API_SECRET) {
     warnings.push('Cloudinary credentials (CLOUDINARY_CLOUD_NAME / API_KEY / API_SECRET) are incomplete; PDF/asset uploads will fail in production.');
+  }
+
+  if ('TOTP_ENCRYPTION_KEY' in target) {
+    const totpKey = String(target.TOTP_ENCRYPTION_KEY || '').trim();
+    if (!totpKey || KNOWN_INSECURE_SECRETS.has(totpKey)) {
+      errors.push('TOTP_ENCRYPTION_KEY must be configured with a unique random production secret.');
+    } else if (totpKey.length < 32) {
+      errors.push('TOTP_ENCRYPTION_KEY must be at least 32 characters (or 64 hex characters) in production.');
+    } else if (totpKey === jwtSecret) {
+      errors.push('TOTP_ENCRYPTION_KEY must be independent from JWT_SECRET.');
+    }
+  }
+
+  const rawTrustProxy = String(target.TRUST_PROXY_HOPS ?? '').trim().toLowerCase();
+  if (rawTrustProxy === 'true') {
+    errors.push('TRUST_PROXY_HOPS cannot be set to unbounded "true" in production. Set an explicit hop count (e.g. 1) or proxy subnet.');
   }
 
   const execPath = target.PUPPETEER_EXECUTABLE_PATH ?? process.env.PUPPETEER_EXECUTABLE_PATH;
