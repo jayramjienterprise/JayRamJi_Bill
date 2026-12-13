@@ -548,7 +548,19 @@ describe('Payment Accounts & Proof Management Suite', () => {
     const draftId = draftRes.body.data.invoice._id;
     await request(app).post(`/api/invoices/${draftId}/finalize`).set('Authorization', `Bearer ${token}`).set('x-business-id', business._id.toString());
 
-    // 3. Record ₹1,000 through UPI with screenshot proof
+    // 3. Upload & record ₹1,000 through UPI with screenshot proof
+    const validProofPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const proofUpload = await request(app)
+      .post(`/api/invoices/${draftId}/payments/proof`)
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-business-id', business._id.toString())
+      .attach('file', validProofPng, { filename: 'upi_screenshot.png', contentType: 'image/png' });
+    expect(proofUpload.status).toBe(200);
+    const uploadedProof = proofUpload.body.data.proof;
+
     const pay1 = await request(app)
       .post(`/api/invoices/${draftId}/payments`)
       .set('Authorization', `Bearer ${token}`)
@@ -558,12 +570,7 @@ describe('Payment Accounts & Proof Management Suite', () => {
         method: 'UPI',
         paymentAccountId: upiAcc._id,
         referenceNumber: 'UPI12345678',
-        proof: {
-          publicId: 'proof_123',
-          secureUrl: 'https://res.cloudinary.com/test-cloud/image/upload/v1/upi_screenshot.png',
-          format: 'png',
-          fileType: 'image/png',
-        },
+        proof: uploadedProof,
       });
 
     expect(pay1.status).toBe(201);
@@ -606,7 +613,7 @@ describe('Payment Accounts & Proof Management Suite', () => {
 
     const upiPayment = histRes.body.data.payments.find((p: any) => p.method === 'UPI');
     expect(upiPayment.paymentAccountSnapshot.name).toBe('Jay Ramji UPI');
-    expect(upiPayment.proof.secureUrl).toContain('upi_screenshot.png');
+    expect(upiPayment.proof.secureUrl).toBe(uploadedProof.secureUrl);
 
     const bankPayment = histRes.body.data.payments.find((p: any) => p.method === 'BANK_TRANSFER');
     expect(bankPayment.paymentAccountSnapshot.name).toBe('HDFC Bank');

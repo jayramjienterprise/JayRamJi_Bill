@@ -361,24 +361,28 @@ describe('Phase 7 — GST Payment Hardening, Fault Injection, Reconciliation & E
     const pay1Id = pay1Res.body.data.payment._id;
 
     // Attach payment proof later via PATCH /:id/payments/:paymentId/proof
+    const validProofPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const proofUploadRes = await request(app)
+      .post(`/api/gst-invoices/${draft._id}/payments/proof`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .set('x-business-id', business._id.toString())
+      .attach('file', validProofPng, { filename: 'upi_screenshot.png', contentType: 'image/png' });
+    expect(proofUploadRes.status).toBe(200);
+    const uploadedProof = proofUploadRes.body.data.proof;
+
     const attachRes = await request(app)
       .patch(`/api/gst-invoices/${draft._id}/payments/${pay1Id}/proof`)
       .set('Authorization', `Bearer ${ownerToken}`)
       .set('x-business-id', business._id.toString())
       .send({
-        proof: {
-          publicId: 'businesses/test/proof_late_1',
-          secureUrl: 'https://res.cloudinary.com/test/image/upload/v1/proof_late_1.png',
-          format: 'png',
-          fileType: 'image/png',
-          originalFilename: 'upi_screenshot.png',
-        },
+        proof: uploadedProof,
       });
     expect(attachRes.status).toBe(200);
     expect(attachRes.body.data.payment.amountMinor).toBe(200000);
-    expect(attachRes.body.data.payment.proof.secureUrl).toBe(
-      'https://res.cloudinary.com/test/image/upload/v1/proof_late_1.png'
-    );
+    expect(attachRes.body.data.payment.proof.secureUrl).toBe(uploadedProof.secureUrl);
 
     const proofAudit = await AuditLog.findOne({
       businessId: business._id,
@@ -488,7 +492,7 @@ describe('Phase 7 — GST Payment Hardening, Fault Injection, Reconciliation & E
     // Reversed payment retains proof intact
     const pay1Db = await Payment.findById(pay1Id);
     expect(pay1Db!.status).toBe('REVERSED');
-    expect(pay1Db!.proof?.secureUrl).toBe('https://res.cloudinary.com/test/image/upload/v1/proof_late_1.png');
+    expect(pay1Db!.proof?.secureUrl).toBe(uploadedProof.secureUrl);
 
     // Read-only Financial Reconciliation verifies zero discrepancies
     const reconRes = await request(app)
@@ -745,7 +749,10 @@ describe('Phase 7 — GST Payment Hardening, Fault Injection, Reconciliation & E
     // 7. Failure DURING Cloudinary proof upload -> explicit recoverable error (never fake mock-cloud outside test)
     const prevNodeEnv = process.env.NODE_ENV;
     process.env.NODE_ENV = 'production';
-    const validPngHead = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const validPngHead = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      'base64'
+    );
     const cloudSpy = jest.spyOn(cloudinary.uploader, 'upload_stream').mockImplementation(((_opts: any, cb: any) => {
       const Writable = require('stream').Writable;
       return new Writable({
@@ -848,7 +855,10 @@ describe('Phase 7 — GST Payment Hardening, Fault Injection, Reconciliation & E
     const { token: qrToken, sessionId } = createSess.body.data;
 
     // Concurrent mobile uploads on the same QR token -> atomic claim allows only one
-    const pngBuf = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const pngBuf = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      'base64'
+    );
     const [up1, up2] = await Promise.all([
       request(app)
         .post(`/api/upload-sessions/public/${qrToken}/upload`)

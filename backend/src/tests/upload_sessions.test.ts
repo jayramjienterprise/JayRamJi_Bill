@@ -36,6 +36,15 @@ import { Invoice } from '../database/models/Invoice';
 import { PaymentAccount } from '../database/models/PaymentAccount';
 import { UploadSession } from '../database/models/UploadSession';
 
+const VALID_PNG_BUF = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+  'base64'
+);
+const VALID_JPEG_BUF = Buffer.from(
+  '/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAACAAIDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AKpAB//Z',
+  'base64'
+);
+
 jest.setTimeout(30000);
 
 let user: any;
@@ -136,12 +145,11 @@ describe('Payment Proof: Device Upload & Phone QR Upload Suite', () => {
 
   describe('A. Device Direct Upload', () => {
     it('1. should upload valid PNG image proof from desktop device', async () => {
-      const buffer = Buffer.from('fake-image-content-png');
       const res = await request(app)
         .post('/api/upload-sessions/direct-upload')
         .set('Authorization', `Bearer ${token}`)
         .set('x-business-id', business._id.toString())
-        .attach('file', buffer, { filename: 'receipt.png', contentType: 'image/png' });
+        .attach('file', VALID_PNG_BUF, { filename: 'receipt.png', contentType: 'image/png' });
 
       expect(res.status).toBe(200);
       expect(res.body.data.proof).toBeDefined();
@@ -277,10 +285,9 @@ describe('Payment Proof: Device Upload & Phone QR Upload Suite', () => {
       const rawToken = createRes.body.data.token;
 
       // Phone uploads proof photo
-      const buffer = Buffer.from('phone-camera-proof-photo');
       const uploadRes = await request(app)
         .post(`/api/upload-sessions/public/${rawToken}/upload`)
-        .attach('file', buffer, { filename: 'gpay_receipt.jpg', contentType: 'image/jpeg' });
+        .attach('file', VALID_JPEG_BUF, { filename: 'gpay_receipt.jpg', contentType: 'image/jpeg' });
 
       expect(uploadRes.status).toBe(200);
       expect(uploadRes.body.data.proof.secureUrl).toBeDefined();
@@ -297,7 +304,7 @@ describe('Payment Proof: Device Upload & Phone QR Upload Suite', () => {
       // Trying to upload again with same token is rejected
       const dupUploadRes = await request(app)
         .post(`/api/upload-sessions/public/${rawToken}/upload`)
-        .attach('file', buffer, { filename: 'another.jpg', contentType: 'image/jpeg' });
+        .attach('file', VALID_JPEG_BUF, { filename: 'another.jpg', contentType: 'image/jpeg' });
       expect(dupUploadRes.status).toBe(400);
     });
 
@@ -316,10 +323,9 @@ describe('Payment Proof: Device Upload & Phone QR Upload Suite', () => {
       const publicRes = await request(app).get(`/api/upload-sessions/public/${rawToken}`);
       expect(publicRes.status).toBe(410);
 
-      const buffer = Buffer.from('photo');
       const uploadRes = await request(app)
         .post(`/api/upload-sessions/public/${rawToken}/upload`)
-        .attach('file', buffer, { filename: 'photo.jpg', contentType: 'image/jpeg' });
+        .attach('file', VALID_JPEG_BUF, { filename: 'photo.jpg', contentType: 'image/jpeg' });
       expect(uploadRes.status).toBe(410);
     });
 
@@ -342,12 +348,11 @@ describe('Payment Proof: Device Upload & Phone QR Upload Suite', () => {
       });
 
       // 1. Desktop user uploads proof
-      const buffer = Buffer.from('gpay_screenshot');
       const proofRes = await request(app)
         .post('/api/upload-sessions/direct-upload')
         .set('Authorization', `Bearer ${token}`)
         .set('x-business-id', business._id.toString())
-        .attach('file', buffer, { filename: 'gpay_receipt.png', contentType: 'image/png' });
+        .attach('file', VALID_PNG_BUF, { filename: 'gpay_receipt.png', contentType: 'image/png' });
       const proof = proofRes.body.data.proof;
 
       // 2. User creates draft and finalizes with payment + proof
@@ -428,10 +433,9 @@ describe('Payment Proof: Device Upload & Phone QR Upload Suite', () => {
       const rawToken = sessionRes.body.data.token;
 
       // 3. Phone uploads bank deposit slip / NEFT screenshot
-      const buffer = Buffer.from('neft_screenshot_proof');
       await request(app)
         .post(`/api/upload-sessions/public/${rawToken}/upload`)
-        .attach('file', buffer, { filename: 'neft_receipt.jpg', contentType: 'image/jpeg' });
+        .attach('file', VALID_JPEG_BUF, { filename: 'neft_receipt.jpg', contentType: 'image/jpeg' });
 
       // 4. Laptop polling receives proof
       const pollRes = await request(app)

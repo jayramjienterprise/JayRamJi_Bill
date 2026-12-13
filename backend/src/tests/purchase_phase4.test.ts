@@ -135,10 +135,16 @@ describe('Purchase Module - Phase 4: Automation (AI/OCR Bill Extraction & CSV Im
 
       const initialStock1 = (await Product.findById(product1._id))!.stockQuantity;
 
+      const { PDFDocument } = await import('pdf-lib');
+      const pdfDoc = await PDFDocument.create();
+      pdfDoc.addPage([400, 400]);
+      const basePdf = Buffer.from(await pdfDoc.save());
+      const validBillPdfBytes = Buffer.concat([basePdf, Buffer.from('\n' + mockBillText + '\n')]);
+
       const res = await request(app)
         .post('/api/purchases/extract-bill')
         .set('Authorization', `Bearer ${token}`)
-        .attach('billFile', Buffer.from(mockBillText), 'invoice_sample.txt');
+        .attach('billFile', validBillPdfBytes, { filename: 'invoice_sample.pdf', contentType: 'application/pdf' });
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
@@ -237,12 +243,15 @@ Invalid Item With Zero Qty,UNKNOWN-SKU,0,500,0,18
     let attachmentId: string;
 
     it('should upload and attach bill document to purchase order', async () => {
-      const dummyPdf = Buffer.from('%PDF-1.4 Mock Invoice Bill Content');
+      const { PDFDocument } = await import('pdf-lib');
+      const pdfDoc = await PDFDocument.create();
+      pdfDoc.addPage([300, 400]);
+      const dummyPdf = Buffer.from(await pdfDoc.save());
 
       const res = await request(app)
         .post(`/api/purchases/${purchaseId}/attachments`)
         .set('Authorization', `Bearer ${token}`)
-        .attach('attachment', dummyPdf, 'signed_vendor_invoice.pdf');
+        .attach('attachment', dummyPdf, { filename: 'signed_vendor_invoice.pdf', contentType: 'application/pdf' });
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);

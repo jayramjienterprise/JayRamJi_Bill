@@ -160,11 +160,15 @@ describe('Phase 3 — GST Invoice Payments, Proofs, Overpayment & Concurrent Rec
     const invId = finalized._id;
 
     // 1. Upload proof
+    const validPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      'base64'
+    );
     const proofRes = await request(app)
       .post(`/api/gst-invoices/${invId}/payments/proof`)
       .set('Authorization', `Bearer ${token}`)
       .set('x-business-id', business._id.toString())
-      .attach('file', Buffer.from('fake-png-content'), {
+      .attach('file', validPng, {
         filename: 'upi_receipt.png',
         contentType: 'image/png',
       });
