@@ -56,7 +56,7 @@ export default function GstPaymentHistory({
   const [reverseReason, setReverseReason] = useState('');
   const [reversing, setReversing] = useState(false);
   const [reverseError, setReverseError] = useState<string | null>(null);
-  const [proofPreview, setProofPreview] = useState<PaymentProof | null>(null);
+  const [proofPreview, setProofPreview] = useState<(PaymentProof & { paymentId?: string }) | null>(null);
 
   const [attachTarget, setAttachTarget] = useState<GstPaymentRecord | null>(null);
   const [pendingProof, setPendingProof] = useState<PaymentProof | null>(null);
@@ -207,7 +207,7 @@ export default function GstPaymentHistory({
                   {proofUrl ? (
                     <button
                       type="button"
-                      onClick={() => setProofPreview(p.proof || null)}
+                      onClick={() => setProofPreview(p.proof ? { ...p.proof, paymentId: p._id || p.id } : null)}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border-app bg-surface-app hover:bg-surface-2-app text-xs font-semibold text-text-secondary cursor-pointer transition"
                     >
                       <Eye className="w-3.5 h-3.5" aria-hidden="true" />
@@ -433,7 +433,12 @@ export default function GstPaymentHistory({
               </div>
               <div className="flex items-center gap-2">
                 <a
-                  href={proofPreview.secureUrl}
+                  href={
+                    apiClient.resolveProtectedFileUrl(
+                      proofPreview.secureUrl,
+                      proofPreview.paymentId ? `/files/proofs/${proofPreview.paymentId}` : undefined
+                    ) || proofPreview.secureUrl
+                  }
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-border-app text-xs font-semibold text-primary-700 hover:bg-surface-2-app"
@@ -453,14 +458,24 @@ export default function GstPaymentHistory({
               {proofPreview.format?.toLowerCase() === 'pdf' ||
               proofPreview.fileType?.includes('pdf') ? (
                 <iframe
-                  src={proofPreview.secureUrl}
+                  src={
+                    apiClient.resolveProtectedFileUrl(
+                      proofPreview.secureUrl,
+                      proofPreview.paymentId ? `/files/proofs/${proofPreview.paymentId}` : undefined
+                    ) || proofPreview.secureUrl
+                  }
                   title="Payment Proof PDF"
                   className="w-full h-[65vh] rounded border border-border-app bg-white"
                 />
               ) : (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
-                  src={proofPreview.secureUrl}
+                  src={
+                    apiClient.resolveProtectedFileUrl(
+                      proofPreview.secureUrl,
+                      proofPreview.paymentId ? `/files/proofs/${proofPreview.paymentId}` : undefined
+                    ) || proofPreview.secureUrl
+                  }
                   alt="Payment proof receipt"
                   className="max-w-full max-h-[65vh] object-contain rounded-lg"
                 />

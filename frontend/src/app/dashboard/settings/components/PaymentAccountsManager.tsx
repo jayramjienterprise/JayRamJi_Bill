@@ -275,7 +275,14 @@ export default function PaymentAccountsManager() {
                         {acc.qrAssetUrl && (
                           <div className="flex justify-between items-center pt-1 border-t border-border-light">
                             <span className="text-text-muted">QR Code:</span>
-                            <img src={acc.qrAssetUrl} alt="QR Code" className="w-8 h-8 object-contain rounded border border-border-app" />
+                            <img
+                              src={apiClient.resolveProtectedFileUrl(
+                                acc.qrAssetUrl,
+                                acc.qrAssetId ? `/files/assets/${acc.qrAssetId}` : undefined
+                              )}
+                              alt="QR Code"
+                              className="w-8 h-8 object-contain rounded border border-border-app"
+                            />
                           </div>
                         )}
                       </>

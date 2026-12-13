@@ -5,6 +5,7 @@ import {
   ApiError,
   createOperationIdempotencyKey,
   extractFilenameFromDisposition,
+  resolveApiBaseUrl,
 } from './client';
 import {
   bpsToGstPercentInput,
@@ -22,6 +23,7 @@ import {
 } from '../utils/gstFormat';
 import { getStateNameByCode, inferStateCode } from '../utils/indianStates';
 import { applyCatalogueQuickAdd, createNewGstItemRow } from '../utils/gstQuickAdd';
+import { buildCspDirectives, buildSecurityHeaders } from '../security/csp';
 import type { Product } from './types';
 
 test('gstFormat utilities format minor units, IST dates, and Indian financial years accurately', () => {
@@ -543,4 +545,88 @@ test('Phase 8 analytics ApiClient methods route scope and GST analytics params a
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('Phase 10.5 resolveApiBaseUrl enforces production HTTPS and security ApiClient methods route cleanly', async () => {
+  assert.throws(
+    () => resolveApiBaseUrl({ configuredUrl: 'http://api.example.com/api', nodeEnv: 'production' }),
+    /https:\/\//
+  );
+  assert.equal(
+    resolveApiBaseUrl({ configuredUrl: 'https://api.example.com/api/', nodeEnv: 'production' }),
+    'https://api.example.com/api'
+  );
+  assert.equal(
+    resolveApiBaseUrl({ configuredUrl: '', hostname: 'invoice.jayramjienterprise.in', nodeEnv: 'production' }),
+    'https://backend.invoice.jayramjienterprise.in/api'
+  );
+  assert.equal(
+    resolveApiBaseUrl({ configuredUrl: '', hostname: 'random-host.example', nodeEnv: 'production' }),
+    'https://backend.invoice.jayramjienterprise.in/api'
+  );
+  assert.equal(
+    resolveApiBaseUrl({ configuredUrl: '', hostname: 'localhost', nodeEnv: 'development' }),
+    'http://localhost:5000/api'
+  );
+
+  const originalFetch = globalThis.fetch;
+  const captured: Array<{ url: string; method: string; body: string }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    captured.push({
+      url: typeof input === 'string' ? input : input.toString(),
+      method: String(init?.method || 'GET'),
+      body: String(init?.body || ''),
+    });
+    return new Response(JSON.stringify({ success: true, data: { twoFactorEnabled: false, ok: true } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await apiClient.getAccountSecurity();
+    await apiClient.verifyTwoFactorLogin({ challengeToken: 'chal-1', code: '123456' });
+    await apiClient.getSecuritySummary();
+    await apiClient.getSecurityEvents({ alertsOnly: true, limit: 10 });
+
+    assert.ok(captured[0].url.endsWith('/auth/security'));
+    assert.ok(captured[1].url.endsWith('/auth/2fa/verify-login'));
+    assert.equal(captured[1].method, 'POST');
+    assert.ok(captured[2].url.endsWith('/security/summary'));
+    assert.ok(captured[3].url.includes('/security/events?'));
+    assert.ok(captured[3].url.includes('alertsOnly=true'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test('Phase 10.6 environment-specific CSP allows unsafe-eval & HMR only in development and enforces strict production CSP', () => {
+  const devCsp = buildCspDirectives({ nodeEnv: 'development', apiUrl: 'http://localhost:5000/api' });
+  assert.ok(devCsp.includes("script-src 'self' 'unsafe-inline' 'unsafe-eval'"));
+  assert.ok(devCsp.includes('ws://localhost:*'));
+  assert.ok(devCsp.includes('ws://127.0.0.1:*'));
+  assert.ok(devCsp.includes('http://localhost:5000'));
+  assert.ok(devCsp.includes("frame-ancestors 'none'"));
+  assert.ok(devCsp.includes("object-src 'none'"));
+
+  const prodCsp = buildCspDirectives({ nodeEnv: 'production' });
+  assert.equal(prodCsp.includes("'unsafe-eval'"), false);
+  assert.ok(prodCsp.includes("script-src 'self' 'unsafe-inline';"));
+  assert.equal(prodCsp.includes('ws://'), false);
+  assert.equal(prodCsp.includes('http://localhost:5000'), false);
+  assert.ok(prodCsp.includes('https://backend.invoice.jayramjienterprise.in'));
+  assert.ok(prodCsp.includes('https://res.cloudinary.com'));
+  assert.ok(prodCsp.includes("frame-ancestors 'none'"));
+  assert.ok(prodCsp.includes("object-src 'none'"));
+
+  const testCsp = buildCspDirectives({ nodeEnv: 'test' });
+  assert.equal(testCsp.includes("'unsafe-eval'"), false);
+
+  const devHeaders = buildSecurityHeaders({ nodeEnv: 'development' });
+  const prodHeaders = buildSecurityHeaders({ nodeEnv: 'production' });
+  assert.equal(devHeaders.some((h) => h.key === 'Strict-Transport-Security'), false);
+  assert.ok(prodHeaders.some((h) => h.key === 'Strict-Transport-Security'));
+  assert.equal(prodHeaders.find((h) => h.key === 'X-Frame-Options')?.value, 'DENY');
+  assert.equal(prodHeaders.find((h) => h.key === 'X-Content-Type-Options')?.value, 'nosniff');
 });

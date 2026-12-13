@@ -6,10 +6,11 @@ import { useDashboard } from '../layout';
 import { apiClient } from '../../../lib/api/client';
 import { INDIAN_GST_STATES } from '../../../lib/utils/indianStates';
 import PaymentAccountsManager from './components/PaymentAccountsManager';
+import AccountSecurityManager from './components/AccountSecurityManager';
 
 export default function SettingsPage() {
   const { activeBusinessId, refreshSession } = useDashboard();
-  const [activeTab, setActiveTab] = useState<'PROFILE' | 'PAYMENT_ACCOUNTS'>('PROFILE');
+  const [activeTab, setActiveTab] = useState<'PROFILE' | 'PAYMENT_ACCOUNTS' | 'SECURITY'>('PROFILE');
   const [loading, setLoading] = useState(true);
   const [submitLoading, setSubmitLoading] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -287,6 +288,18 @@ export default function SettingsPage() {
           >
             Payment Accounts
           </button>
+          <button
+            type="button"
+            id="settings-tab-security"
+            onClick={() => setActiveTab('SECURITY')}
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition cursor-pointer ${
+              activeTab === 'SECURITY'
+                ? 'bg-surface-app text-text-primary shadow-sm'
+                : 'text-text-secondary hover:text-text-primary'
+            }`}
+          >
+            Security &amp; 2FA
+          </button>
           <Link
             href="/dashboard/settings/conditions"
             className="px-4 py-2 text-xs font-bold rounded-lg transition cursor-pointer text-text-secondary hover:text-text-primary hover:bg-surface-app/50"
@@ -298,6 +311,8 @@ export default function SettingsPage() {
 
       {activeTab === 'PAYMENT_ACCOUNTS' ? (
         <PaymentAccountsManager />
+      ) : activeTab === 'SECURITY' ? (
+        <AccountSecurityManager />
       ) : (
         <>
           {successMsg && (

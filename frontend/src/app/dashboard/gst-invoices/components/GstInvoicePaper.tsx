@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useMemo } from 'react';
+import { apiClient } from '../../../../lib/api/client';
 import type {
   GstAssetSnapshot,
   GstBankAccountSnapshot,
@@ -797,7 +798,14 @@ export default function GstInvoicePaper({
                                     {/* eslint-disable-next-line @next/next/no-img-element */}
                                     <img
                                       className="gst-a4-logo-img"
-                                      src={data.assets.logo.secureUrl}
+                                      src={
+                                        apiClient.resolveProtectedFileUrl(
+                                          data.assets.logo.secureUrl,
+                                          (data.assets.logo as any).assetId
+                                            ? `/files/assets/${(data.assets.logo as any).assetId}`
+                                            : undefined
+                                        ) || data.assets.logo.secureUrl
+                                      }
                                       alt="Business Logo"
                                     />
                                   </td>
@@ -1191,7 +1199,14 @@ export default function GstInvoicePaper({
                                     className={`gst-a4-stamp-img${
                                       data.assets?.signature?.secureUrl ? '' : ' solo-asset'
                                     }`}
-                                    src={data.assets.stamp.secureUrl}
+                                    src={
+                                      apiClient.resolveProtectedFileUrl(
+                                        data.assets.stamp.secureUrl,
+                                        (data.assets.stamp as any).assetId
+                                          ? `/files/assets/${(data.assets.stamp as any).assetId}`
+                                          : undefined
+                                      ) || data.assets.stamp.secureUrl
+                                    }
                                     alt="Company Stamp"
                                   />
                                 </>
@@ -1205,7 +1220,14 @@ export default function GstInvoicePaper({
                                         ? ''
                                         : ' solo-asset'
                                     }`}
-                                    src={data.assets.signature.secureUrl}
+                                    src={
+                                      apiClient.resolveProtectedFileUrl(
+                                        data.assets.signature.secureUrl,
+                                        (data.assets.signature as any).assetId
+                                          ? `/files/assets/${(data.assets.signature as any).assetId}`
+                                          : undefined
+                                      ) || data.assets.signature.secureUrl
+                                    }
                                     alt="Authorised Signature"
                                   />
                                 </>

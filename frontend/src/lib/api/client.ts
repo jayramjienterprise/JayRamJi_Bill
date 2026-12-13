@@ -75,12 +75,50 @@ export function createOperationIdempotencyKey(operation: string, targetId?: stri
   return targetId ? `${operation}:${targetId}:${randomSuffix}` : `${operation}:${randomSuffix}`;
 }
 
-// Direct Render backend in production and local express in dev
-const BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL ||
-  (typeof window !== 'undefined' && (window.location.hostname.includes('jayramjienterprise.in') || window.location.hostname.includes('vercel.app'))
-    ? 'https://backend.invoice.jayramjienterprise.in/api'
-    : 'http://localhost:5000/api');
+export function resolveApiBaseUrl(options?: {
+  configuredUrl?: string | null;
+  hostname?: string | null;
+  nodeEnv?: string | null;
+}): string {
+  const configured = String(options?.configuredUrl ?? process.env.NEXT_PUBLIC_API_URL ?? '').trim();
+  const nodeEnv = String(options?.nodeEnv ?? process.env.NODE_ENV ?? 'development');
+  const hostname = String(
+    options?.hostname ?? (typeof window !== 'undefined' ? window.location.hostname : '')
+  )
+    .trim()
+    .toLowerCase();
+
+  if (configured) {
+    if (
+      nodeEnv === 'production' &&
+      configured.startsWith('http://') &&
+      !configured.startsWith('http://localhost') &&
+      !configured.startsWith('http://127.0.0.1')
+    ) {
+      throw new Error('NEXT_PUBLIC_API_URL must use https:// in production deployments.');
+    }
+    return configured.replace(/\/+$/, '');
+  }
+
+  if (
+    hostname === 'jayramjienterprise.in' ||
+    hostname.endsWith('.jayramjienterprise.in') ||
+    hostname.endsWith('.vercel.app')
+  ) {
+    return 'https://backend.invoice.jayramjienterprise.in/api';
+  }
+
+  if (nodeEnv === 'production') {
+    if (hostname === 'localhost' || hostname === '127.0.0.1') {
+      return 'http://localhost:5000/api';
+    }
+    return 'https://backend.invoice.jayramjienterprise.in/api';
+  }
+
+  return 'http://localhost:5000/api';
+}
+
+const BASE_URL = resolveApiBaseUrl();
 
 export class ApiError extends Error {
   public code: string;
@@ -100,6 +138,24 @@ export class ApiError extends Error {
 class ApiClient {
   public getBaseUrl(): string {
     return BASE_URL;
+  }
+
+  public resolveProtectedFileUrl(rawUrl?: string | null, fallbackApiPath?: string | null): string | undefined {
+    const trimmed = String(rawUrl || '').trim();
+    if (trimmed.startsWith('data:')) {
+      return trimmed;
+    }
+    if (trimmed.startsWith('/api/')) {
+      return `${BASE_URL}${trimmed.replace(/^\/api/, '')}`;
+    }
+    if (trimmed.startsWith('/files/') || trimmed.startsWith('/public/')) {
+      return `${BASE_URL}${trimmed}`;
+    }
+    if (trimmed.includes('/authenticated/') && fallbackApiPath) {
+      const normalized = fallbackApiPath.replace(/^\/api/, '');
+      return `${BASE_URL}${normalized.startsWith('/') ? normalized : `/${normalized}`}`;
+    }
+    return trimmed || undefined;
   }
   /**
    * Performs an asynchronous fetch request and returns structured data
@@ -1255,6 +1311,94 @@ class ApiClient {
     const formData = new FormData();
     formData.append('file', file);
     return this.post<{ proof: any }>(`/upload-sessions/public/${token}/upload`, formData);
+  }
+
+  // Phase 10.5 — Account Security, 2FA & Workspace Security Monitoring
+  public async verifyTwoFactorLogin(payload: {
+    challengeToken: string;
+    code?: string;
+    recoveryCode?: string;
+  }): Promise<{ user: any; usedRecoveryCode?: boolean; remainingRecoveryCodes?: number }> {
+    return this.post('/auth/2fa/verify-login', payload);
+  }
+
+  public async getAccountSecurity(): Promise<{
+    twoFactorEnabled: boolean;
+    twoFactorEnrolledAt: string | null;
+    remainingRecoveryCodes: number;
+    passwordChangedAt: string | null;
+    lastLoginAt: string | null;
+    hasRecentSensitiveAuth: boolean;
+    isPrivileged: boolean;
+    twoFactorRecommended: boolean;
+    recentEvents: Array<any>;
+  }> {
+    return this.get('/auth/security');
+  }
+
+  public async reauthenticate(payload: { currentPassword: string; code?: string }): Promise<{
+    reauthenticatedAt: string;
+    validForSeconds: number;
+  }> {
+    return this.post('/auth/reauthenticate', payload);
+  }
+
+  public async startTwoFactorEnrollment(payload: { currentPassword?: string }): Promise<{
+    otpauthUrl: string;
+    qrCodeDataUrl: string;
+    manualEntryKey: string;
+    expiresAt: string;
+  }> {
+    return this.post('/auth/2fa/enroll/start', payload);
+  }
+
+  public async confirmTwoFactorEnrollment(code: string): Promise<{
+    enabled: boolean;
+    enrolledAt: string;
+    recoveryCodes: string[];
+  }> {
+    return this.post('/auth/2fa/enroll/confirm', { code });
+  }
+
+  public async disableTwoFactor(payload: {
+    currentPassword: string;
+    code?: string;
+    recoveryCode?: string;
+  }): Promise<{ enabled: boolean; message: string }> {
+    return this.post('/auth/2fa/disable', payload);
+  }
+
+  public async regenerateRecoveryCodes(payload: {
+    currentPassword: string;
+    code: string;
+  }): Promise<{ recoveryCodes: string[] }> {
+    return this.post('/auth/2fa/recovery-codes/regenerate', payload);
+  }
+
+  public async changePassword(payload: {
+    currentPassword: string;
+    newPassword: string;
+    code?: string;
+  }): Promise<{ message: string }> {
+    return this.post('/auth/change-password', payload);
+  }
+
+  public async revokeOtherSessions(payload: { currentPassword?: string }): Promise<{ message: string }> {
+    return this.post('/auth/sessions/revoke-others', payload);
+  }
+
+  public async getSecuritySummary(): Promise<any> {
+    return this.get('/security/summary');
+  }
+
+  public async getSecurityEvents(params?: { page?: number; limit?: number; category?: string; alertsOnly?: boolean }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.page) sp.set('page', String(params.page));
+    if (params?.limit) sp.set('limit', String(params.limit));
+    if (params?.category) sp.set('category', params.category);
+    if (params?.alertsOnly) sp.set('alertsOnly', 'true');
+    const qs = sp.toString();
+    return this.get(`/security/events${qs ? `?${qs}` : ''}`);
   }
 }
 

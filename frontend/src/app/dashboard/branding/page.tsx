@@ -152,7 +152,11 @@ export default function BrandingPage() {
             {/* Active Preview */}
             <div className="mt-4 border border-dashed border-border-app rounded-lg h-36 flex items-center justify-center bg-surface-2-app overflow-hidden p-2 relative">
               {activeLogo ? (
-                <img src={activeLogo.secureUrl} alt="Logo" className="max-h-full max-w-full object-contain" />
+                <img
+                  src={apiClient.resolveProtectedFileUrl(activeLogo.secureUrl, `/files/assets/${activeLogo.id || (activeLogo as any)._id}`)}
+                  alt="Logo"
+                  className="max-h-full max-w-full object-contain"
+                />
               ) : (
                 <span className="text-xs text-text-muted">No active logo</span>
               )}
@@ -221,7 +225,11 @@ export default function BrandingPage() {
             {/* Active Preview */}
             <div className="mt-4 border border-dashed border-border-app rounded-lg h-36 flex items-center justify-center bg-surface-2-app overflow-hidden p-2 relative">
               {activeStamp ? (
-                <img src={activeStamp.secureUrl} alt="Stamp" className="max-h-full max-w-full object-contain" />
+                <img
+                  src={apiClient.resolveProtectedFileUrl(activeStamp.secureUrl, `/files/assets/${activeStamp.id || (activeStamp as any)._id}`)}
+                  alt="Stamp"
+                  className="max-h-full max-w-full object-contain"
+                />
               ) : (
                 <span className="text-xs text-text-muted">No active stamp</span>
               )}
@@ -291,7 +299,11 @@ export default function BrandingPage() {
             {/* Active Preview */}
             <div className="mt-4 border border-dashed border-border-app rounded-lg h-36 flex items-center justify-center bg-surface-2-app overflow-hidden p-2 relative">
               {activeSignature ? (
-                <img src={activeSignature.secureUrl} alt="Signature" className="max-h-full max-w-full object-contain" />
+                <img
+                  src={apiClient.resolveProtectedFileUrl(activeSignature.secureUrl, `/files/assets/${activeSignature.id || (activeSignature as any)._id}`)}
+                  alt="Signature"
+                  className="max-h-full max-w-full object-contain"
+                />
               ) : (
                 <span className="text-xs text-text-muted">No active signature</span>
               )}

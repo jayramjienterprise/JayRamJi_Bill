@@ -185,6 +185,19 @@ export default function PublicInvoiceSharePage({ params }: { params: Promise<{ t
 
   if (isGstPublicInvoice(invoice)) {
     const structuredPreview = mapPreviewDtoToStructuredData(invoice.preview as GstPreviewDto);
+    if (structuredPreview.assets) {
+      structuredPreview.assets = {
+        logo: structuredPreview.assets.logo?.secureUrl
+          ? { secureUrl: apiClient.resolveProtectedFileUrl(structuredPreview.assets.logo.secureUrl) || structuredPreview.assets.logo.secureUrl }
+          : null,
+        stamp: structuredPreview.assets.stamp?.secureUrl
+          ? { secureUrl: apiClient.resolveProtectedFileUrl(structuredPreview.assets.stamp.secureUrl) || structuredPreview.assets.stamp.secureUrl }
+          : null,
+        signature: structuredPreview.assets.signature?.secureUrl
+          ? { secureUrl: apiClient.resolveProtectedFileUrl(structuredPreview.assets.signature.secureUrl) || structuredPreview.assets.signature.secureUrl }
+          : null,
+      };
+    }
     const isCancelled = invoice.status === 'CANCELLED';
 
     return (
@@ -312,7 +325,20 @@ export default function PublicInvoiceSharePage({ params }: { params: Promise<{ t
                     (totals.taxTotalMinor || 0) +
                     (totals.discountMinor || 0)) / 100,
             }}
-            assets={(assets || invoice.assetSnapshot || {}) as React.ComponentProps<typeof InvoicePaper>['assets']}
+            assets={(() => {
+              const rawAssets = assets || invoice.assetSnapshot || {};
+              return {
+                logo: rawAssets.logo?.secureUrl
+                  ? { secureUrl: apiClient.resolveProtectedFileUrl(rawAssets.logo.secureUrl) || rawAssets.logo.secureUrl }
+                  : null,
+                stamp: rawAssets.stamp?.secureUrl
+                  ? { secureUrl: apiClient.resolveProtectedFileUrl(rawAssets.stamp.secureUrl) || rawAssets.stamp.secureUrl }
+                  : null,
+                signature: rawAssets.signature?.secureUrl
+                  ? { secureUrl: apiClient.resolveProtectedFileUrl(rawAssets.signature.secureUrl) || rawAssets.signature.secureUrl }
+                  : null,
+              } as React.ComponentProps<typeof InvoicePaper>['assets'];
+            })()}
             isDraft={invoice.status === 'DRAFT'}
           />
         </div>

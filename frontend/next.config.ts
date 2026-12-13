@@ -1,7 +1,15 @@
 import type { NextConfig } from "next";
+import { buildSecurityHeaders } from "./src/lib/security/csp";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  async headers() {
+    return [
+      {
+        source: "/(.*)",
+        headers: buildSecurityHeaders(),
+      },
+    ];
+  },
 };
 
 export default nextConfig;

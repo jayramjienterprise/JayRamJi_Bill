@@ -1,4 +1,5 @@
 import React from 'react';
+import { apiClient } from '../../../../lib/api/client';
 
 export interface InvoiceItem {
   serialNumber?: number;
@@ -199,7 +200,12 @@ export default function InvoicePaper({
           <div className="col-span-3 flex justify-start items-center">
             {assets?.logo?.secureUrl ? (
               <img
-                src={assets.logo.secureUrl}
+                src={
+                  apiClient.resolveProtectedFileUrl(
+                    assets.logo.secureUrl,
+                    (assets.logo as any).assetId ? `/files/assets/${(assets.logo as any).assetId}` : undefined
+                  ) || assets.logo.secureUrl
+                }
                 alt="Business Logo"
                 className="max-h-32 max-w-full object-contain"
               />
@@ -449,7 +455,12 @@ export default function InvoicePaper({
             <div className="w-48 h-[120px] flex items-end justify-center relative mb-2 pointer-events-none">
               {assets?.stamp?.secureUrl && (
                 <img
-                  src={assets.stamp.secureUrl}
+                  src={
+                    apiClient.resolveProtectedFileUrl(
+                      assets.stamp.secureUrl,
+                      (assets.stamp as any).assetId ? `/files/assets/${(assets.stamp as any).assetId}` : undefined
+                    ) || assets.stamp.secureUrl
+                  }
                   alt="Business Stamp"
                   style={{
                     width: '128px',
@@ -463,7 +474,14 @@ export default function InvoicePaper({
               )}
               {assets?.signature?.secureUrl && (
                 <img
-                  src={assets.signature.secureUrl}
+                  src={
+                    apiClient.resolveProtectedFileUrl(
+                      assets.signature.secureUrl,
+                      (assets.signature as any).assetId
+                        ? `/files/assets/${(assets.signature as any).assetId}`
+                        : undefined
+                    ) || assets.signature.secureUrl
+                  }
                   alt="Authorized Signature"
                   style={{
                     width: '180px',
