@@ -23,6 +23,7 @@ import {
 } from '../utils/gstFormat';
 import { getStateNameByCode, inferStateCode } from '../utils/indianStates';
 import { applyCatalogueQuickAdd, createNewGstItemRow } from '../utils/gstQuickAdd';
+import { formatQuantityValue, formatQuantityWithUnit } from '../utils/quantityFormat';
 import { buildCspDirectives, buildSecurityHeaders } from '../security/csp';
 import type { Product } from './types';
 
@@ -629,4 +630,30 @@ test('Phase 10.6 environment-specific CSP allows unsafe-eval & HMR only in devel
   assert.ok(prodHeaders.some((h) => h.key === 'Strict-Transport-Security'));
   assert.equal(prodHeaders.find((h) => h.key === 'X-Frame-Options')?.value, 'DENY');
   assert.equal(prodHeaders.find((h) => h.key === 'X-Content-Type-Options')?.value, 'nosniff');
+});
+
+test('Shared quantity-with-unit formatter strips trailing zeros and never invents missing units', () => {
+  assert.equal(formatQuantityValue(20), '20');
+  assert.equal(formatQuantityValue(20.0), '20');
+  assert.equal(formatQuantityValue(2.5), '2.5');
+  assert.equal(formatQuantityValue(0.75), '0.75');
+  assert.equal(formatQuantityValue('2.500'), '2.5');
+
+  assert.equal(formatQuantityWithUnit(20, 'Mtr'), '20 Mtr');
+  assert.equal(formatQuantityWithUnit(20.0, 'Mtr'), '20 Mtr');
+  assert.equal(formatQuantityWithUnit(5, 'Nos'), '5 Nos');
+  assert.equal(formatQuantityWithUnit(2, 'Pcs'), '2 Pcs');
+  assert.equal(formatQuantityWithUnit(10, 'Kg'), '10 Kg');
+  assert.equal(formatQuantityWithUnit(2.5, 'Kg'), '2.5 Kg');
+  assert.equal(formatQuantityWithUnit(0.75, 'Mtr'), '0.75 Mtr');
+  assert.equal(formatQuantityWithUnit(1, 'Set'), '1 Set');
+  assert.equal(formatQuantityWithUnit(3, 'Hours'), '3 Hours');
+  assert.equal(formatQuantityWithUnit(4, '  Sq.Ft  '), '4 Sq.Ft');
+
+  // Historical items without unit must display quantity only — never undefined, null, or invented default
+  assert.equal(formatQuantityWithUnit(5, undefined), '5');
+  assert.equal(formatQuantityWithUnit(5, null), '5');
+  assert.equal(formatQuantityWithUnit(5, ''), '5');
+  assert.equal(formatQuantityWithUnit(5, '   '), '5');
+  assert.equal(formatQuantityWithUnit(2.5, null), '2.5');
 });
