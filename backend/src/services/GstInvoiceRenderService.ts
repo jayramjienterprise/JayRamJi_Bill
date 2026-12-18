@@ -211,7 +211,7 @@ export class GstInvoiceRenderService {
       description: String(item.description || ''),
       hsnSac: item.hsnSac ?? null,
       quantity: Number(item.quantity || 0),
-      uom: item.uom || 'NOS',
+      uom: typeof item.uom === 'string' && item.uom.trim() ? item.uom.trim() : null,
       unitPriceMinor: Number(item.unitPriceMinor || 0),
       gstRateBps: Number(item.gstRateBps ?? 1800),
       taxableAmountMinor: Number(item.taxableAmountMinor || 0),
