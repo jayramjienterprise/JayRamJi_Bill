@@ -1,5 +1,6 @@
 import { GST_INVOICE_CSS } from './styles';
 import { IGstSummaryItem, SupplyType } from '../../../database/models/Invoice';
+import { formatQuantityValue, formatQuantityWithUnit } from '../../../utils/quantityFormat';
 
 export interface GstPdfRenderInput {
   invoice: {
@@ -122,9 +123,7 @@ export function formatSignedRoundOff(minor: number): string {
 }
 
 export function formatQty(quantity: number): string {
-  if (!Number.isFinite(quantity)) return '0';
-  if (Number.isInteger(quantity)) return String(quantity);
-  return Number(quantity.toFixed(3)).toString();
+  return formatQuantityValue(quantity);
 }
 
 export function formatGstRatePct(rateBps: number): string {
@@ -151,7 +150,7 @@ function estimateVisualItemLines(description: string): number {
   const rawLines = String(description || '').split(/\r?\n/);
   let count = 0;
   for (const line of rawLines) {
-    count += Math.max(1, Math.ceil(line.length / 36));
+    count += Math.max(1, Math.ceil(line.length / 32));
   }
   return Math.max(1, count);
 }
@@ -263,7 +262,7 @@ export function renderGstInvoiceHtml(data: GstPdfRenderInput): string {
         <td class="col-no">${item.serialNumber}</td>
         <td class="col-desc">${escapeHtml(item.description)}</td>
         <td class="col-hsn">${escapeHtml(item.hsnSac || '')}</td>
-        <td class="col-qty">${escapeHtml(formatQty(item.quantity))}</td>
+        <td class="col-qty">${escapeHtml(formatQuantityWithUnit(item.quantity, item.uom))}</td>
         <td class="col-rate">${escapeHtml(formatAmountNoSymbol(item.unitPriceMinor))}</td>
         <td class="col-gst">${escapeHtml(formatGstRatePct(item.gstRateBps))}</td>
         <td class="col-amt">${escapeHtml(formatAmountNoSymbol(item.taxableAmountMinor))}</td>

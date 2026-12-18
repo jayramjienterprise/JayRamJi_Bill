@@ -281,7 +281,7 @@ td, th {
 }
 
 .col-desc {
-  width: 71mm;
+  width: 63mm;
   text-align: left;
   white-space: pre-wrap;
 }
@@ -297,7 +297,7 @@ td, th {
 }
 
 .col-qty {
-  width: 10mm;
+  width: 18mm;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
