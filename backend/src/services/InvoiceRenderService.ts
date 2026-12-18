@@ -1,4 +1,5 @@
 import { escapeHtml, isSafeRenderImageSrc } from './PdfSecurityHelper';
+import { formatQuantityWithUnit } from '../utils/quantityFormat';
 
 export interface InvoiceRenderData {
   invoice: {
@@ -59,7 +60,7 @@ export interface InvoiceRenderData {
   items: Array<{
     serialNumber: number;
     description: string;
-    uom: string;
+    uom?: string | null;
     quantity: number;
     unitPrice: number;
     amount: number;
@@ -107,7 +108,7 @@ export class InvoiceRenderService {
         <tr style="height: 14.15pt;">
           <td style="border: 1px solid black; padding: 6px; text-align: center;">${escapeHtml(it.serialNumber)}</td>
           <td style="border: 1px solid black; padding: 6px; white-space: pre-wrap; text-align: left;">${escapeHtml(it.description)}</td>
-          <td style="border: 1px solid black; padding: 6px; text-align: center; font-weight: bold;">${escapeHtml(it.quantity)}</td>
+          <td style="border: 1px solid black; padding: 6px; text-align: center; font-weight: bold; overflow-wrap: break-word; word-break: normal;">${escapeHtml(formatQuantityWithUnit(it.quantity, it.uom))}</td>
           <td style="border: 1px solid black; padding: 6px; text-align: right; font-weight: 600;">${escapeHtml((it.unitPrice || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }))}</td>
           <td style="border: 1px solid black; padding: 6px; text-align: right; font-weight: bold;">${escapeHtml((it.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }))}</td>
         </tr>
@@ -504,8 +505,8 @@ export class InvoiceRenderService {
               <thead>
                 <tr>
                   <th style="width: 8.5%; text-align: center;">SR NO.</th>
-                  <th style="width: 55.4%;">DESCRIPTION OF GOODS / SERVICES</th>
-                  <th style="width: 8.6%; text-align: center;">QTY</th>
+                  <th style="width: 50.0%;">DESCRIPTION OF GOODS / SERVICES</th>
+                  <th style="width: 14.0%; text-align: center;">QTY</th>
                   <th style="width: 13.7%; text-align: right;">RATE (₹)</th>
                   <th style="width: 13.8%; text-align: right;">AMOUNT (₹)</th>
                 </tr>
