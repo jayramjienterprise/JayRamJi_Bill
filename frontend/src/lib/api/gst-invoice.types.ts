@@ -37,7 +37,7 @@ export interface GstInvoiceItem {
   type: 'SERVICE' | 'PRODUCT';
   description: string;
   hsnSac: string | null;
-  uom: string;
+  uom?: string | null;
   quantity: number;
   enteredUnitPriceMinor?: number | null;
   unitPriceMinor: number;
@@ -437,7 +437,7 @@ export interface GstPreviewDto {
     serialNumber: number;
     description: string;
     hsnSac: string | null;
-    uom: string;
+    uom?: string | null;
     quantity: number;
     enteredUnitPriceMinor: number;
     unitPriceMinor: number;
@@ -736,7 +736,7 @@ export interface GstHsnSacReportResponse {
     hsnSac: string | null;
     hsnSacDisplay: string;
     isMissingHsnSac: boolean;
-    uom: string;
+    uom?: string | null;
     gstRateBps: number;
     gstRatePercent: number;
     itemTypes: string[];
@@ -852,7 +852,7 @@ export interface GstProductReportResponse {
     productId: string | null;
     description: string;
     type: 'PRODUCT' | 'SERVICE';
-    uom: string;
+    uom?: string | null;
     hsnSac: string | null;
     gstRateBps: number;
     gstRatePercent: number;
