@@ -29,7 +29,7 @@ export function mapPreviewDtoToStructuredData(dto: GstPreviewDto): GstStructured
       type: 'PRODUCT',
       description: it.description,
       hsnSac: it.hsnSac,
-      uom: it.uom,
+      uom: it.uom ?? null,
       quantity: it.quantity,
       enteredUnitPriceMinor: it.enteredUnitPriceMinor,
       unitPriceMinor: it.unitPriceMinor,

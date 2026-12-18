@@ -1054,7 +1054,7 @@ export default function GstInvoiceForm({
             type: r.type,
             description: r.description.trim() || '—',
             hsnSac: r.hsnSac.trim() || null,
-            uom: r.uom.trim() || 'Nos',
+            uom: r.uom.trim() || null,
             quantity: safeQty,
             enteredUnitPriceMinor: paise ?? fallbackCalc?.enteredUnitPriceMinor ?? 0,
             unitPriceMinor: rateMinor,
