@@ -1,9 +1,11 @@
 import React from 'react';
 import { apiClient } from '../../../../lib/api/client';
+import { formatQuantityWithUnit } from '../../../../lib/utils/quantityFormat';
 
 export interface InvoiceItem {
   serialNumber?: number;
   description: string;
+  uom?: string | null;
   quantity: number;
   unitPrice: number; // float (Rupees)
   amount: number; // float (Rupees)
@@ -319,8 +321,8 @@ export default function InvoicePaper({
             <thead>
               <tr className="bg-[#f6e0d0] border-b border-black font-bold uppercase text-black">
                 <th className="py-1 px-2 border-r border-black text-center w-[7.3%]">SR NO.</th>
-                <th className="py-1 px-2 border-r border-black text-left w-[43.8%]">DESCRIPTION OF GOODS</th>
-                <th className="py-1 px-2 border-r border-black text-center w-[8.9%]">QTY</th>
+                <th className="py-1 px-2 border-r border-black text-left w-[39.2%]">DESCRIPTION OF GOODS</th>
+                <th className="py-1 px-2 border-r border-black text-center w-[13.5%]">QTY</th>
                 <th className="py-1 px-2 border-r border-black text-right w-[20.0%]">PRICE</th>
                 <th className="py-1 px-2 text-right w-[20.0%]">AMOUNT</th>
               </tr>
@@ -331,7 +333,7 @@ export default function InvoicePaper({
                 <tr key={it.serialNumber} className="border-b border-black font-medium text-black min-h-[15pt]">
                   <td className="py-1 px-2 border-r border-black text-center">{it.serialNumber}</td>
                   <td className="py-1 px-2 border-r border-black uppercase whitespace-pre-wrap">{it.description}</td>
-                  <td className="py-1 px-2 border-r border-black text-center font-bold">{it.quantity}</td>
+                  <td className="py-1 px-2 border-r border-black text-center font-bold break-words">{formatQuantityWithUnit(it.quantity, it.uom)}</td>
                   <td className="py-1 px-2 border-r border-black text-right font-semibold">
                     {it.unitPrice.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                   </td>
