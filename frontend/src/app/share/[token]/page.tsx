@@ -47,6 +47,7 @@ interface PublicNormalInvoice {
   };
   items: Array<{
     description: string;
+    uom?: string | null;
     quantity: number;
     unitPriceMinor: number;
     lineTotalMinor: number;
@@ -304,6 +305,7 @@ export default function PublicInvoiceSharePage({ params }: { params: Promise<{ t
             customer={customer as React.ComponentProps<typeof InvoicePaper>['customer']}
             items={items.map((it) => ({
               description: it.description,
+              uom: it.uom,
               quantity: it.quantity,
               unitPrice: it.unitPriceMinor / 100,
               amount: it.lineTotalMinor / 100,

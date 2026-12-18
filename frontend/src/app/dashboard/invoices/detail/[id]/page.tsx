@@ -651,6 +651,7 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
 
   const invoiceItems = invoice.items.map((it: any) => ({
     description: it.description,
+    uom: it.uom,
     quantity: it.quantity,
     unitPrice: it.unitPriceMinor / 100,
     amount: (it.quantity * it.unitPriceMinor) / 100,
