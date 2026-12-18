@@ -16,6 +16,7 @@ interface ItemInput {
   description: string;
   uom: string;
   quantity: number;
+  quantityInput?: string;
   unitPriceMinor: number;
   priceFloat: string; // user input representation
   section: 'ITEM' | 'LABOUR' | 'PART';
@@ -272,6 +273,7 @@ export default function CreateInvoicePage() {
         next[existingIdx] = {
           ...next[existingIdx],
           quantity: currentQty + 1,
+          quantityInput: String(currentQty + 1),
         };
         return next;
       }
@@ -285,6 +287,7 @@ export default function CreateInvoicePage() {
           description: product.name,
           uom: product.uom || 'JOB',
           quantity: 1,
+          quantityInput: '1',
           unitPriceMinor: product.defaultPriceMinor,
           priceFloat,
           section,
@@ -302,6 +305,7 @@ export default function CreateInvoicePage() {
         description: '',
         uom: 'JOB',
         quantity: 1,
+        quantityInput: '1',
         unitPriceMinor: 0,
         priceFloat: '',
         section,
@@ -314,9 +318,14 @@ export default function CreateInvoicePage() {
       const next = [...prev];
       const current = { ...next[index], ...fields };
 
-      if (fields.quantity !== undefined) {
+      if (fields.quantityInput !== undefined) {
+        const val = parseFloat(fields.quantityInput);
+        current.quantityInput = fields.quantityInput;
+        current.quantity = isNaN(val) || val <= 0 ? 0 : val;
+      } else if (fields.quantity !== undefined) {
         const val = typeof fields.quantity === 'number' ? fields.quantity : parseFloat(String(fields.quantity));
-        current.quantity = isNaN(val) || val < 1 ? 1 : val;
+        current.quantity = isNaN(val) || val <= 0 ? 0 : val;
+        current.quantityInput = current.quantity > 0 ? String(current.quantity) : '';
       }
 
       if (fields.priceFloat !== undefined) {
@@ -478,6 +487,12 @@ export default function CreateInvoicePage() {
       setErrorMsg('Please add at least one item, labour, or part to the invoice');
       return;
     }
+    for (let idx = 0; idx < items.length; idx++) {
+      if (!items[idx].quantity || Number(items[idx].quantity) <= 0) {
+        setErrorMsg(`Item ${idx + 1}: Quantity must be greater than zero`);
+        return;
+      }
+    }
 
     // Payment validation if Paid or Partial
     if (paymentStatus === 'PARTIAL') {
@@ -599,8 +614,17 @@ export default function CreateInvoicePage() {
   }
 
   function renderInvoicePaper() {
-    const formattedPreviewItems = previewItems.map((it: any) => ({
+    const sourceItems =
+      previewItems.length === items.length && previewItems.length > 0
+        ? previewItems.map((it: any, idx: number) => ({
+            ...it,
+            uom: items[idx]?.uom ?? it.uom,
+          }))
+        : items;
+
+    const formattedPreviewItems = sourceItems.map((it: any) => ({
       description: it.description,
+      uom: it.uom,
       quantity: it.quantity,
       unitPrice: (it.unitPriceMinor || 0) / 100,
       amount: ((it.quantity || 0) * (it.unitPriceMinor || 0)) / 100,
@@ -814,7 +838,7 @@ export default function CreateInvoicePage() {
                     if (it.section !== 'ITEM') return null;
                     return (
                       <div key={idx} className="flex flex-col sm:grid sm:grid-cols-12 gap-2.5 items-center bg-surface-2-app/20 p-3 rounded-lg border border-border-app">
-                        <div className="w-full sm:col-span-6">
+                        <div className="w-full sm:col-span-5">
                           <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Item Description</label>
                           <input
                             type="text"
@@ -826,17 +850,31 @@ export default function CreateInvoicePage() {
                           />
                         </div>
                         <div className="w-full flex items-center gap-2 sm:contents">
-                          <div className="flex-1 sm:col-span-2">
-                            <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Qty</label>
-                            <input
-                              type="number"
-                              min="1"
-                              placeholder="Qty"
-                              value={it.quantity || ''}
-                              onChange={(e) => handleUpdateItem(idx, { quantity: Math.max(1, parseFloat(e.target.value) || 1) })}
-                              className="w-full px-2.5 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-center font-semibold"
-                              required
-                            />
+                          <div className="flex-1 sm:col-span-3">
+                            <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Qty &amp; Unit</label>
+                            <div className="flex gap-1">
+                              <input
+                                type="number"
+                                step="0.001"
+                                min="0.001"
+                                placeholder="Qty"
+                                aria-label={`Item ${idx + 1} quantity`}
+                                value={it.quantityInput ?? (it.quantity || '')}
+                                onChange={(e) => handleUpdateItem(idx, { quantityInput: e.target.value })}
+                                className="w-1/2 px-2 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-center font-semibold"
+                                required
+                              />
+                              <input
+                                type="text"
+                                maxLength={16}
+                                placeholder="Unit"
+                                aria-label={`Item ${idx + 1} unit`}
+                                value={it.uom || ''}
+                                onChange={(e) => handleUpdateItem(idx, { uom: e.target.value })}
+                                className="w-1/2 px-2 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-center font-medium text-text-secondary"
+                                required
+                              />
+                            </div>
                           </div>
                           <div className="flex-1 sm:col-span-3">
                             <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Price (₹)</label>
@@ -888,7 +926,7 @@ export default function CreateInvoicePage() {
                     if (it.section !== 'LABOUR') return null;
                     return (
                       <div key={idx} className="flex flex-col sm:grid sm:grid-cols-12 gap-2.5 items-center bg-surface-2-app/20 p-3 rounded-lg border border-border-app">
-                        <div className="w-full sm:col-span-6">
+                        <div className="w-full sm:col-span-5">
                           <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Labour Description</label>
                           <input
                             type="text"
@@ -900,17 +938,31 @@ export default function CreateInvoicePage() {
                           />
                         </div>
                         <div className="w-full flex items-center gap-2 sm:contents">
-                          <div className="flex-1 sm:col-span-2">
-                            <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Qty</label>
-                            <input
-                              type="number"
-                              min="1"
-                              placeholder="Qty"
-                              value={it.quantity || ''}
-                              onChange={(e) => handleUpdateItem(idx, { quantity: Math.max(1, parseFloat(e.target.value) || 1) })}
-                              className="w-full px-2.5 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-center font-semibold"
-                              required
-                            />
+                          <div className="flex-1 sm:col-span-3">
+                            <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Qty &amp; Unit</label>
+                            <div className="flex gap-1">
+                              <input
+                                type="number"
+                                step="0.001"
+                                min="0.001"
+                                placeholder="Qty"
+                                aria-label={`Labour ${idx + 1} quantity`}
+                                value={it.quantityInput ?? (it.quantity || '')}
+                                onChange={(e) => handleUpdateItem(idx, { quantityInput: e.target.value })}
+                                className="w-1/2 px-2 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-center font-semibold"
+                                required
+                              />
+                              <input
+                                type="text"
+                                maxLength={16}
+                                placeholder="Unit"
+                                aria-label={`Labour ${idx + 1} unit`}
+                                value={it.uom || ''}
+                                onChange={(e) => handleUpdateItem(idx, { uom: e.target.value })}
+                                className="w-1/2 px-2 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-center font-medium text-text-secondary"
+                                required
+                              />
+                            </div>
                           </div>
                           <div className="flex-1 sm:col-span-3">
                             <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Amount (₹)</label>
@@ -962,7 +1014,7 @@ export default function CreateInvoicePage() {
                     if (it.section !== 'PART') return null;
                     return (
                       <div key={idx} className="flex flex-col sm:grid sm:grid-cols-12 gap-2.5 items-center bg-surface-2-app/20 p-3 rounded-lg border border-border-app">
-                        <div className="w-full sm:col-span-6">
+                        <div className="w-full sm:col-span-5">
                           <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Part Description</label>
                           <input
                             type="text"
@@ -974,17 +1026,31 @@ export default function CreateInvoicePage() {
                           />
                         </div>
                         <div className="w-full flex items-center gap-2 sm:contents">
-                          <div className="flex-1 sm:col-span-2">
-                            <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Qty</label>
-                            <input
-                              type="number"
-                              min="1"
-                              placeholder="Qty"
-                              value={it.quantity || ''}
-                              onChange={(e) => handleUpdateItem(idx, { quantity: Math.max(1, parseFloat(e.target.value) || 1) })}
-                              className="w-full px-2.5 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-center font-semibold"
-                              required
-                            />
+                          <div className="flex-1 sm:col-span-3">
+                            <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Qty &amp; Unit</label>
+                            <div className="flex gap-1">
+                              <input
+                                type="number"
+                                step="0.001"
+                                min="0.001"
+                                placeholder="Qty"
+                                aria-label={`Part ${idx + 1} quantity`}
+                                value={it.quantityInput ?? (it.quantity || '')}
+                                onChange={(e) => handleUpdateItem(idx, { quantityInput: e.target.value })}
+                                className="w-1/2 px-2 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-center font-semibold"
+                                required
+                              />
+                              <input
+                                type="text"
+                                maxLength={16}
+                                placeholder="Unit"
+                                aria-label={`Part ${idx + 1} unit`}
+                                value={it.uom || ''}
+                                onChange={(e) => handleUpdateItem(idx, { uom: e.target.value })}
+                                className="w-1/2 px-2 py-1.5 bg-surface-app border border-border-app rounded-lg text-sm text-center font-medium text-text-secondary"
+                                required
+                              />
+                            </div>
                           </div>
                           <div className="flex-1 sm:col-span-3">
                             <label className="block text-[10px] font-bold text-text-muted uppercase sm:hidden mb-1">Price (₹)</label>
