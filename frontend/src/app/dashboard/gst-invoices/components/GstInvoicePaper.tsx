@@ -2,6 +2,7 @@
 
 import React, { useMemo } from 'react';
 import { apiClient } from '../../../../lib/api/client';
+import { formatQuantityWithUnit } from '../../../../lib/utils/quantityFormat';
 import type {
   GstAssetSnapshot,
   GstBankAccountSnapshot,
@@ -73,12 +74,6 @@ function fmtSignedRoundOff(minor: number | undefined | null): string {
   })}`;
 }
 
-function fmtQty(qty: number): string {
-  if (!Number.isFinite(qty)) return '0';
-  if (Number.isInteger(qty)) return String(qty);
-  return Number(qty.toFixed(3)).toString();
-}
-
 function fmtRatePct(bps: number | null | undefined): string {
   const n = Number(bps ?? 0);
   return `${(n / 100).toFixed(n % 100 === 0 ? 0 : 2)}%`;
@@ -88,7 +83,7 @@ function estimateVisualLines(description: string): number {
   const rawLines = String(description || '').split(/\r?\n/);
   let count = 0;
   for (const line of rawLines) {
-    count += Math.max(1, Math.ceil(line.length / 36));
+    count += Math.max(1, Math.ceil(line.length / 32));
   }
   return Math.max(1, count);
 }
@@ -359,7 +354,7 @@ const SCOPED_A4_CSS = `
 }
 
 .gst-a4-col-desc {
-  width: 71mm;
+  width: 63mm;
   text-align: left;
   white-space: pre-wrap;
 }
@@ -375,7 +370,7 @@ const SCOPED_A4_CSS = `
 }
 
 .gst-a4-col-qty {
-  width: 10mm;
+  width: 18mm;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
@@ -910,7 +905,7 @@ export default function GstInvoicePaper({
                       <td className="gst-a4-col-no">{item.serialNumber}</td>
                       <td className="gst-a4-col-desc">{item.description || '—'}</td>
                       <td className="gst-a4-col-hsn">{item.hsnSac || ''}</td>
-                      <td className="gst-a4-col-qty">{fmtQty(item.quantity)}</td>
+                      <td className="gst-a4-col-qty">{formatQuantityWithUnit(item.quantity, item.uom)}</td>
                       <td className="gst-a4-col-rate">
                         {pendingNums && !totals ? (
                           <span className="gst-a4-pending-val">…</span>
