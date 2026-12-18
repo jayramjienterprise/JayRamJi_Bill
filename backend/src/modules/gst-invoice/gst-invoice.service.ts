@@ -1895,7 +1895,7 @@ export class GstInvoiceService {
           serialNumber: idx + 1,
           description: item.description,
           hsnSac: item.hsnSac ?? null,
-          uom: item.uom,
+          uom: typeof item.uom === 'string' && item.uom.trim() ? item.uom.trim() : null,
           quantity: item.quantity,
           enteredUnitPriceMinor: item.enteredUnitPriceMinor ?? item.unitPriceMinor,
           unitPriceMinor: item.unitPriceMinor,

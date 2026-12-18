@@ -141,7 +141,7 @@ export interface GstPreviewDto {
     serialNumber: number;
     description: string;
     hsnSac: string | null;
-    uom: string;
+    uom?: string | null;
     quantity: number;
     enteredUnitPriceMinor: number;
     unitPriceMinor: number;
