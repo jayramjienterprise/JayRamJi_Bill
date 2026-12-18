@@ -88,7 +88,7 @@ function buildPublicRenderData(invoice: any, assetData: any) {
   const formattedItems = invoice.items.map((item: any, index: number) => ({
     serialNumber: index + 1,
     description: item.description,
-    uom: item.uom || 'Unit',
+    uom: typeof item.uom === 'string' && item.uom.trim() ? item.uom.trim() : null,
     quantity: item.quantity,
     unitPrice: item.unitPriceMinor / 100,
     amount: (item.quantity * item.unitPriceMinor) / 100,
